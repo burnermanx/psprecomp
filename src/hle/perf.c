@@ -5,6 +5,7 @@
 #include "psprecomp/log.h"
 #include "host_clock.h"
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,15 @@ static void emit_line(const char *s) {
 #endif
 }
 
+void psp_perf_note(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (psp_perf_on) emit_line(line); else psp_log("%s", line);
+}
+
 static uint64_t snap[PSP_PERF_N];
 
 static void report(int n, uint64_t dt_us) {
@@ -106,9 +116,12 @@ static void *reporter(void *arg) {
         report(n, now - last);
         last = now;
         if (n % 10 == 0) {
-            char top[400], line[512];
+            char top[400], th[300], line[800];
             psp_hle_perf_top(top, sizeof top, 1, 10);
             snprintf(line, sizeof line, "perf-top[%d] (last 10 s, calls by switches/timeouts): %s\n", n, top);
+            emit_line(line);
+            psp_threadman_perf_threads(th, sizeof th, 6);
+            snprintf(line, sizeof line, "perf-threads[%d] (last 10 s, parks): %s\n", n, th);
             emit_line(line);
         }
     }
@@ -133,6 +146,10 @@ void psp_perf_stop(void) {
     char top[600], line[700];
     psp_hle_perf_top(top, sizeof top, 0, 10);
     snprintf(line, sizeof line, "perf-top[total] calls by switches/timeouts: %s\n", top);
+    emit_line(line);
+    char th[300];
+    psp_threadman_perf_threads(th, sizeof th, 8);
+    snprintf(line, sizeof line, "perf-threads[total] parks since the last report: %s\n", th);
     emit_line(line);
     if (g_file) { fclose(g_file); g_file = NULL; }
     psp_perf_on = 0;

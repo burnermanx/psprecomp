@@ -57,6 +57,7 @@ add_library(psprecomp STATIC
     src/hle/misc.c
     src/hle/audio_hist.c
     src/hle/perf.c
+    src/platform.c
 )
 
 target_include_directories(psprecomp PUBLIC

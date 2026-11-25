@@ -10,6 +10,8 @@
  * front buffer, and compare it against the same frame from an emulator.
  */
 
+#include <pthread.h>
+#include <time.h>
 #include "psprecomp/hle.h"
 #include "psprecomp/perf.h"
 #include "psprecomp/log.h"
@@ -88,6 +90,36 @@ static uint32_t *g_snap;
 static int g_snap_w = PSP_SCREEN_W, g_snap_h = PSP_SCREEN_H;
 static _Atomic uint32_t g_snap_seq;
 
+/* The presenter used to poll g_snap_seq every millisecond. It now sleeps on
+ * this and is woken when a frame is published (or after `ms` at the latest, so
+ * its other flags are still looked at): the same frames in the same order, with
+ * about a thirtieth of the wakeups -- which matters on a phone. */
+static pthread_mutex_t g_snap_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_snap_cv = PTHREAD_COND_INITIALIZER;
+static atomic_int      g_snap_waiting;
+
+static void snap_notify(void) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (!atomic_load(&g_snap_waiting)) return;
+    pthread_mutex_lock(&g_snap_m);
+    pthread_cond_broadcast(&g_snap_cv);
+    pthread_mutex_unlock(&g_snap_m);
+}
+
+void psp_display_wait_snapshot(uint32_t seq, unsigned ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000u;
+    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&g_snap_m);
+    atomic_fetch_add(&g_snap_waiting, 1);
+    if (atomic_load(&g_snap_seq) == seq)
+        pthread_cond_timedwait(&g_snap_cv, &g_snap_m, &ts);
+    atomic_fetch_sub(&g_snap_waiting, 1);
+    pthread_mutex_unlock(&g_snap_m);
+}
+
 static void snap_capture(void) {
     const uint32_t *fpx;
     int fw, fh;
@@ -106,6 +138,7 @@ static void snap_capture(void) {
         g_snap_us = psp_host_mono_us();
         if (trace_fps_on()) g_snap_hash = hash_px(g_snap, (size_t)fw * (size_t)fh);
         atomic_store_explicit(&g_snap_seq, s + 2, memory_order_release);
+        snap_notify();
         return;
     }
     if (!g_snap) {
@@ -119,6 +152,7 @@ static void snap_capture(void) {
     g_snap_us = psp_host_mono_us();
     if (trace_fps_on()) g_snap_hash = hash_px(g_snap, (size_t)g_snap_w * (size_t)g_snap_h);
     atomic_store_explicit(&g_snap_seq, s + 2, memory_order_release);
+    snap_notify();
 }
 
 /* Host time at which the last completed frame was copied (monotonic us). */

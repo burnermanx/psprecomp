@@ -150,6 +150,8 @@ int      psp_display_read(uint32_t *out);
  * updates *seq when a new frame was copied. `out` must hold w*h pixels of
  * 0xAABBGGRR, with w and h from psp_display_size(). */
 int      psp_display_snapshot(uint32_t *out, uint32_t *seq);
+/* Sleep until a frame newer than `seq` is published, or `ms` pass. */
+void     psp_display_wait_snapshot(uint32_t seq, unsigned ms);
 /* Size of the last completed frame: 480x272, or the backend's internal
  * resolution when it keeps the frame itself. */
 void     psp_display_size(int *w, int *h);

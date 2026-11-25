@@ -41,6 +41,15 @@ void psp_perf_audio_cb(uint64_t gap_us);
  * to it. */
 void psp_hle_perf_note(int kind);       /* kind: 0 = switch/park, 1 = timeout */
 void psp_hle_perf_top(char *out, size_t cap, int delta, int n);
+void psp_threadman_perf_threads(char *out, size_t cap, int n);   /* guest threads that parked most since the last call */
+
+/* One line to the performance log when it is on, else to the diagnostic log. */
+void psp_perf_note(const char *fmt, ...);
+
+/* src/platform.c: host scheduling hints for guest threads (no-ops off Android unless
+ * EMOTIONALSENSE_PIN is set). `role` is only for the log. */
+void psp_platform_boost_thread(const char *role);
+void psp_platform_frame_work(uint64_t work_ns);   /* how long the main guest thread worked this frame */
 
 #ifdef __cplusplus
 }

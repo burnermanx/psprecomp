@@ -544,7 +544,9 @@ static int present_main(void *arg) {
                 fflush(tp);
             }
         }
-        SDL_Delay(1);
+        /* Woken when the guest publishes a frame; 8 ms at most, for g_dirty,
+         * g_refit and g_closed (set by the window thread). */
+        psp_display_wait_snapshot(snap_seq, 8);
     }
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);

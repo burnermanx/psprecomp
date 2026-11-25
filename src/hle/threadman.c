@@ -247,7 +247,16 @@ static HOST_TLS psp_thread *g_tls_me;
  */
 #if PSPRECOMP_REAL_THREADS
 static host_mutex g_baton_m  = HOST_MUTEX_INIT;
+/* Two conditions, because two different things wait on the baton and they
+ * must not wake each other. g_baton_cv: threads that want to RUN, each woken
+ * one at a time (the baton can go to only one of them, so a broadcast wakes
+ * the others for nothing -- the thundering herd). g_ho_cv: parkers that are
+ * letting someone else go first (handover_wait_locked), who care only that
+ * "nobody wants the CPU" became true. The counters say whether anybody is
+ * asleep on each, so a release with no sleepers makes no system call. */
 static host_cond  g_baton_cv = HOST_COND_INIT;
+static host_cond  g_ho_cv    = HOST_COND_INIT;
+static int             g_acq_sleepers, g_ho_sleepers;
 static int             g_baton_owned;
 
 /* Host threads sitting in baton_acquire, i.e. wanting the CPU right now. A
@@ -383,23 +392,37 @@ static uint64_t g_trace_n;
 } while (0)
 
 #if PSPRECOMP_REAL_THREADS
+/* g_baton_m held. The baton is free: tell the one thread that will take it,
+ * and the parkers that may now be able to run. */
+static void baton_free_locked(void) {
+    g_baton_owned = 0;
+    if (g_acq_sleepers) host_cond_signal(&g_baton_cv);
+    if (g_ho_sleepers) host_cond_broadcast(&g_ho_cv);
+}
+
+/* g_baton_m held. Sleep until the baton is free (and it is ours to take). */
+static void baton_wait_free_locked(void) {
+    while (g_baton_owned) {
+        g_acq_sleepers++;
+        host_cond_wait(&g_baton_cv, &g_baton_m);
+        g_acq_sleepers--;
+        if (psp_perf_on) { psp_perf_count(PSP_PERF_BATON_WAKE); if (g_baton_owned) psp_perf_count(PSP_PERF_BATON_USELESS); }
+    }
+}
+
 static void baton_acquire(void) {
     if (g_tls_depth > 0) { g_tls_depth++; return; }   /* already ours */
     host_mutex_lock(&g_baton_m);
     g_baton_waiters++;
-    while (g_baton_owned) {
-        host_cond_wait(&g_baton_cv, &g_baton_m);
-        if (psp_perf_on) { psp_perf_count(PSP_PERF_BATON_WAKE); if (g_baton_owned) psp_perf_count(PSP_PERF_BATON_USELESS); }
-    }
+    baton_wait_free_locked();
     g_baton_waiters--;
     g_baton_owned = 1;
     g_baton_takes++;
     g_tls_depth = 1;
     g_switches++;
     if (psp_perf_on) psp_hle_perf_note(0);
-    /* Whoever is holding a park open for a handover has just got what it was
-     * waiting for. */
-    host_cond_broadcast(&g_baton_cv);
+    /* No wakeup here: the baton is taken, so a parker waiting for "nobody wants
+     * the CPU" still has to wait. */
     TRACE_SCHED("acquired\n");
     host_mutex_unlock(&g_baton_m);
 }
@@ -408,8 +431,7 @@ static void baton_release(void) {
     if (g_tls_depth == 0) return;
     if (--g_tls_depth) return;
     host_mutex_lock(&g_baton_m);
-    g_baton_owned = 0;
-    host_cond_broadcast(&g_baton_cv);
+    baton_free_locked();
     TRACE_SCHED("release\n");
     host_mutex_unlock(&g_baton_m);
 }
@@ -451,9 +473,10 @@ static int handover_wait_locked(void) {
 
     if (psp_perf_on) psp_perf_count(PSP_PERF_HANDOVER_WAIT);
     while (cpu_wanted_locked()) {
-        if (host_cond_until(&g_baton_cv, &g_baton_m, dl)) {
-            return 1;
-        }
+        g_ho_sleepers++;
+        int timed_out = host_cond_until(&g_ho_cv, &g_baton_m, dl);
+        g_ho_sleepers--;
+        if (timed_out) return 1;
     }
     return 0;
 }
@@ -480,8 +503,7 @@ static int park_us_timed(uint64_t timeout_us, uint64_t real_us) {
     if (depth) {                        /* give the CPU away, however nested */
         host_mutex_lock(&g_baton_m);
         takes0 = g_baton_takes;         /* to see, below, whether anyone ran */
-        g_baton_owned = 0;
-        host_cond_broadcast(&g_baton_cv);
+        baton_free_locked();
         host_mutex_unlock(&g_baton_m);
         g_tls_depth = 0;
     }
@@ -512,10 +534,7 @@ static int park_us_timed(uint64_t timeout_us, uint64_t real_us) {
         int handed = (g_baton_takes != takes0);   /* someone ran while we were parked */
         int expired = 0;
         if (cpu_wanted_locked()) { expired = handover_wait_locked(); handed = 1; }
-        while (g_baton_owned) {
-            host_cond_wait(&g_baton_cv, &g_baton_m);
-            if (psp_perf_on) { psp_perf_count(PSP_PERF_BATON_WAKE); if (g_baton_owned) psp_perf_count(PSP_PERF_BATON_USELESS); }
-        }
+        baton_wait_free_locked();
         g_baton_owned = 1;
         g_switches++;
         host_mutex_unlock(&g_baton_m);
@@ -709,12 +728,46 @@ static void boot_record(void) {
 #endif
     g_tls_me = t;
     g_current = t;
+    psp_platform_boost_thread("boot");
 }
 
 /* Hand the CPU over without blocking on anything. A frame wait is the usual
  * caller: it is the guest saying "let a frame pass", which on one core means
  * "let the others run". */
-void psp_threadman_yield(void) { park_for(W_DELAY, TICK_US); }
+/* EMOTIONALSENSE_HOST_TICK_US=<us> (experimental, off by default, 400..5000): how long the
+ * host's main loop really waits between its hooks (the game host's per-slice
+ * work: speed, buttons, fever, score). Default is the 400 us tick, about 2,100
+ * wakeups a second. See min_delay_us for the reason this exists. */
+static uint64_t host_tick_us(void) {
+    static int init;
+    static uint64_t v = REAL_TICK_US;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("EMOTIONALSENSE_HOST_TICK_US");
+        if (e && *e) { long n = atol(e); if (n >= (long)REAL_TICK_US && n <= 5000) v = (uint64_t)n; }
+    }
+    return v;
+}
+
+void psp_threadman_yield(void) {
+#if PSPRECOMP_REAL_THREADS
+    uint64_t real = host_tick_us();
+    if (real != REAL_TICK_US && !g_clock_virtual) {
+        check_terminated();
+        psp_thread *t = g_tls_me;
+        if (t) {
+            host_mutex_lock(&t->wlock);
+            t->wait_kind = W_DELAY;
+            host_mutex_unlock(&t->wlock);
+            t->last_wait_kind = (uint32_t)W_DELAY;
+        }
+        park_us_timed(TICK_US, real);
+        check_terminated();
+        return;
+    }
+#endif
+    park_for(W_DELAY, TICK_US);
+}
 
 /* Wait `us` of *host* time with the CPU handed to the other guest threads.
  * Unlike psp_threadman_delay (virtual time, at most REAL_TICK_US of real wait
@@ -749,6 +802,8 @@ void psp_threadman_sleep_exact(uint64_t us) {
     psp_threadman_sleep_real(us);
 }
 
+static HOST_TLS uint64_t g_tls_frame_exit_us;   /* when this thread's last frame wait ended */
+
 void psp_threadman_frame_wait(void) {
     deliver_tick();
     frame_pacing_init_if_needed();
@@ -771,6 +826,10 @@ void psp_threadman_frame_wait(void) {
     }
 
     check_terminated();
+    /* How long this thread worked since its last frame wait ended: what the
+     * Android performance hint wants to know (src/platform.c). */
+    if (g_tls_frame_exit_us && !g_clock_virtual)
+        psp_platform_frame_work((mono_us() - g_tls_frame_exit_us) * 1000u);
     psp_thread *t = g_tls_me;
 #if PSPRECOMP_REAL_THREADS
     if (t) {
@@ -783,7 +842,31 @@ void psp_threadman_frame_wait(void) {
 #else
     park_us(FRAME_US);
 #endif
+    g_tls_frame_exit_us = mono_us();
     check_terminated();
+}
+
+/* The guest threads that parked most since the last call (n at most): "name#uid=parks ...". */
+void psp_threadman_perf_threads(char *out, size_t cap, int n) {
+    static uint64_t snap[MAX_THREADS];
+    uint64_t d[MAX_THREADS];
+    size_t k = 0;
+    out[0] = 0;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        uint64_t p = g_thread[i].used ? g_thread[i].parks : 0;
+        d[i] = p >= snap[i] ? p - snap[i] : p;
+        snap[i] = p;
+    }
+    for (int r = 0; r < n; r++) {
+        int best = -1;
+        for (int i = 0; i < MAX_THREADS; i++) if (d[i] && (best < 0 || d[i] > d[best])) best = i;
+        if (best < 0) break;
+        int w = snprintf(out + k, cap - k, "%s%s#%u=%llu", r ? " " : "", g_thread[best].name, g_thread[best].uid,
+                         (unsigned long long)d[best]);
+        if (w < 0 || (size_t)w >= cap - k) break;
+        k += (size_t)w;
+        d[best] = 0;
+    }
 }
 
 uint64_t psp_threadman_switches(void) { return g_switches; }
@@ -965,6 +1048,7 @@ static void *guest_thread_main(void *arg) {
     baton_acquire();                        /* wait for our turn on the CPU */
     g_tls_me = t;
     g_current = t;
+    psp_platform_boost_thread("guest");
 
     /* A fresh register file: a thread must not see the leftovers of whatever
      * ran before it. $sp and the o32 argument registers are the firmware's to
@@ -983,7 +1067,7 @@ static void *guest_thread_main(void *arg) {
      * thread itself, and whoever was holding a park open for it is told. */
     host_mutex_lock(&g_baton_m);
     t->cpu_pending = 0;
-    host_cond_broadcast(&g_baton_cv);
+    if (g_ho_sleepers) host_cond_broadcast(&g_ho_cv);   /* "nobody wants the CPU" may hold now */
     host_mutex_unlock(&g_baton_m);
     g_started++;
     if (getenv("EMOTIONALSENSE_DEBUG_THREADS"))
@@ -1235,9 +1319,27 @@ static void park_ticks(uint64_t us, int kind) {
  * how long the guest asked to sleep. */
 void psp_threadman_delay(uint64_t us) { park_ticks(us, W_DELAY); }
 
+/* EMOTIONALSENSE_MIN_DELAY_US=<us> (experimental, off by default): a guest delay
+ * shorter than this really lasts this long on the host. The DJMAX stream feeder
+ * polls with sceKernelDelayThread(100), about 6,000 host wakeups a second; a
+ * phone pays far more per wakeup than a PC. The guest's own clock still sees
+ * the longer sleep, so this is a trade of polling rate for fewer wakeups, to be
+ * measured with EMOTIONALSENSE_PERF, not a default. */
+static uint64_t min_delay_us(void) {
+    static int init;
+    static uint64_t v;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("EMOTIONALSENSE_MIN_DELAY_US");
+        if (e && *e) { long n = atol(e); v = n > 0 && n <= 5000 ? (uint64_t)n : 0; }
+    }
+    return v;
+}
+
 static void hle_DelayThread(void) {
     /* The guest clock is real now, so a delay has to cost real time too. */
-    psp_threadman_sleep_real(psp_arg(0));
+    uint64_t us = psp_arg(0), floor = min_delay_us();
+    psp_threadman_sleep_real(us && us < floor ? floor : us);
     deliver_tick();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }

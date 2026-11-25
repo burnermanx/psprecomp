@@ -247,16 +247,24 @@ static HOST_TLS psp_thread *g_tls_me;
  */
 #if PSPRECOMP_REAL_THREADS
 static host_mutex g_baton_m  = HOST_MUTEX_INIT;
-/* Two conditions, because two different things wait on the baton and they
- * must not wake each other. g_baton_cv: threads that want to RUN, each woken
- * one at a time (the baton can go to only one of them, so a broadcast wakes
- * the others for nothing -- the thundering herd). g_ho_cv: parkers that are
- * letting someone else go first (handover_wait_locked), who care only that
- * "nobody wants the CPU" became true. The counters say whether anybody is
- * asleep on each, so a release with no sleepers makes no system call. */
+/* How the baton wakes sleepers. The default is the original behaviour: one
+ * condition, every event a broadcast -- except that a broadcast nobody is
+ * asleep for is not made (it was a no-op, and a system call). That is the only
+ * change to the default, and it cannot change who runs.
+ *
+ * EMOTIONALSENSE_BATON=targeted is the experiment the round-38 hypothesis
+ * asked for: two conditions, g_baton_cv for threads that want to RUN (one is
+ * woken, the baton can go to only one of them: no thundering herd) and g_ho_cv
+ * for parkers letting someone else go first (handover_wait_locked), who care
+ * only that "nobody wants the CPU" became true. It is NOT the default: it
+ * removed no handover (the baton is not contended: baton_wake/s is ~0 on a PC)
+ * and it changed which thread gets the CPU next, which the virtual-clock speed
+ * check noticed (the host's life hold ran 1.3 times per vblank instead of 2:
+ * the song ended in a game over). See docs/technical.md. */
 static host_cond  g_baton_cv = HOST_COND_INIT;
 static host_cond  g_ho_cv    = HOST_COND_INIT;
 static int             g_acq_sleepers, g_ho_sleepers;
+static int             g_baton_targeted;
 static int             g_baton_owned;
 
 /* Host threads sitting in baton_acquire, i.e. wanting the CPU right now. A
@@ -396,9 +404,16 @@ static uint64_t g_trace_n;
  * and the parkers that may now be able to run. */
 static void baton_free_locked(void) {
     g_baton_owned = 0;
-    if (g_acq_sleepers) host_cond_signal(&g_baton_cv);
-    if (g_ho_sleepers) host_cond_broadcast(&g_ho_cv);
+    if (g_baton_targeted) {
+        if (g_acq_sleepers) host_cond_signal(&g_baton_cv);
+        if (g_ho_sleepers) host_cond_broadcast(&g_ho_cv);
+    } else if (g_acq_sleepers + g_ho_sleepers) {
+        host_cond_broadcast(&g_baton_cv);
+    }
 }
+
+/* The condition a handover waiter sleeps on. */
+static host_cond *ho_cv(void) { return g_baton_targeted ? &g_ho_cv : &g_baton_cv; }
 
 /* g_baton_m held. Sleep until the baton is free (and it is ours to take). */
 static void baton_wait_free_locked(void) {
@@ -421,8 +436,10 @@ static void baton_acquire(void) {
     g_tls_depth = 1;
     g_switches++;
     if (psp_perf_on) psp_hle_perf_note(0);
-    /* No wakeup here: the baton is taken, so a parker waiting for "nobody wants
-     * the CPU" still has to wait. */
+    /* Whoever is holding a park open for a handover has just got what it was
+     * waiting for. (Targeted mode: nothing to tell, the baton is taken, so a
+     * parker waiting for "nobody wants the CPU" still has to wait.) */
+    if (!g_baton_targeted && (g_acq_sleepers + g_ho_sleepers)) host_cond_broadcast(&g_baton_cv);
     TRACE_SCHED("acquired\n");
     host_mutex_unlock(&g_baton_m);
 }
@@ -474,7 +491,7 @@ static int handover_wait_locked(void) {
     if (psp_perf_on) psp_perf_count(PSP_PERF_HANDOVER_WAIT);
     while (cpu_wanted_locked()) {
         g_ho_sleepers++;
-        int timed_out = host_cond_until(&g_ho_cv, &g_baton_m, dl);
+        int timed_out = host_cond_until(ho_cv(), &g_baton_m, dl);
         g_ho_sleepers--;
         if (timed_out) return 1;
     }
@@ -684,6 +701,10 @@ void psp_threadman_reset(void) {
 
 #if PSPRECOMP_REAL_THREADS
     /* The caller is running the module entry: it holds the CPU from here. */
+    {
+        const char *b = getenv("EMOTIONALSENSE_BATON");
+        g_baton_targeted = b && !strcmp(b, "targeted");
+    }
     host_mutex_lock(&g_baton_m);
     g_baton_owned = 1;
     host_mutex_unlock(&g_baton_m);
@@ -1067,7 +1088,8 @@ static void *guest_thread_main(void *arg) {
      * thread itself, and whoever was holding a park open for it is told. */
     host_mutex_lock(&g_baton_m);
     t->cpu_pending = 0;
-    if (g_ho_sleepers) host_cond_broadcast(&g_ho_cv);   /* "nobody wants the CPU" may hold now */
+    if (g_baton_targeted) { if (g_ho_sleepers) host_cond_broadcast(&g_ho_cv); }   /* "nobody wants the CPU" may hold now */
+    else if (g_acq_sleepers + g_ho_sleepers) host_cond_broadcast(&g_baton_cv);
     host_mutex_unlock(&g_baton_m);
     g_started++;
     if (getenv("EMOTIONALSENSE_DEBUG_THREADS"))

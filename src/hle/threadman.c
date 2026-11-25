@@ -63,12 +63,12 @@
 #include "psprecomp/hle.h"
 #include "psprecomp/log.h"
 #include "psprecomp/dispatch.h"
+#include "psprecomp/perf.h"
 
 #include <errno.h>
 #include <stdlib.h>
 #if PSPRECOMP_REAL_THREADS
 #include "host_thread.h"
-#include "psprecomp/perf.h"
 #else
 #define HOST_TLS
 #endif

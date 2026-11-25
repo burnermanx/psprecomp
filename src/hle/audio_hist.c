@@ -242,6 +242,9 @@ static int audio_open(void) {
                         SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
                         AUDIO_OUT_FREQ, want.samples, got.freq, got.samples,
                         (int)got.format, (int)got.channels);
+                psp_perf_note("audio: driver=%s asked %d Hz/%d frames, got %d Hz/%d frames (device buffer %.1f ms)\n",
+                              SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
+                              AUDIO_OUT_FREQ, want.samples, got.freq, got.samples, got.samples * 1000.0 / (got.freq ? got.freq : 1));
                 SDL_PauseAudioDevice(g_dev, 0);   /* devices open paused */
                 g_dev_state = 1;
             }
@@ -416,6 +419,8 @@ void psp_audio_output(int channel, int leftvol, int rightvol,
         uint32_t cfg = ms > 0 ? (uint32_t)ms * AUDIO_OUT_FREQ / 1000 : 0;
         uint32_t base = (uint32_t)g_dev_samples + JITTER_SAMPLES + MARGIN_SAMPLES;
         g_target = base > cfg ? base : cfg;
+        psp_perf_note("audio: prefill target %u frames (%.1f ms): option %d ms, device %d frames\n", g_target,
+                      g_target * 1000.0 / AUDIO_OUT_FREQ, ms, g_dev_samples);
     }
     uint32_t floor = r->block + JITTER_SAMPLES + MARGIN_SAMPLES;
     if (floor > g_target) {

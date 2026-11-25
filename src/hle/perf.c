@@ -1,0 +1,140 @@
+/* psprecomp -- performance log. See include/psprecomp/perf.h. */
+#include "psprecomp/perf.h"
+#include "psprecomp/hle.h"
+#include "psprecomp/audio_hist.h"
+#include "psprecomp/log.h"
+#include "host_clock.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef __ANDROID__
+#  include <android/log.h>
+#endif
+#ifdef _WIN32
+#  include <windows.h>
+#endif
+
+int psp_perf_on;
+
+static uint64_t g_ctr[PSP_PERF_N];
+static uint64_t g_frames, g_frame_dt_sum, g_frame_dt_max, g_frame_last_us;
+static uint64_t g_cb_gap_max;
+static FILE *g_file;
+static pthread_t g_thr;
+static volatile int g_stop, g_started;
+
+void psp_perf_count(int which) {
+    __atomic_fetch_add(&g_ctr[which], 1, __ATOMIC_RELAXED);
+}
+
+void psp_perf_frame(void) {
+    uint64_t now = host_clock_us();
+    if (g_frame_last_us) {
+        uint64_t dt = now - g_frame_last_us;
+        __atomic_fetch_add(&g_frame_dt_sum, dt, __ATOMIC_RELAXED);
+        uint64_t m = __atomic_load_n(&g_frame_dt_max, __ATOMIC_RELAXED);
+        while (dt > m && !__atomic_compare_exchange_n(&g_frame_dt_max, &m, dt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
+    g_frame_last_us = now;
+    __atomic_fetch_add(&g_frames, 1, __ATOMIC_RELAXED);
+}
+
+void psp_perf_audio_cb(uint64_t gap_us) {
+    psp_perf_count(PSP_PERF_CB);
+    uint64_t m = __atomic_load_n(&g_cb_gap_max, __ATOMIC_RELAXED);
+    while (gap_us > m && !__atomic_compare_exchange_n(&g_cb_gap_max, &m, gap_us, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static void emit_line(const char *s) {
+    fputs(s, stderr);
+    fflush(stderr);
+    if (g_file) { fputs(s, g_file); fflush(g_file); }
+#ifdef __ANDROID__
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", s);
+    size_t n = strlen(tmp);
+    if (n && tmp[n - 1] == '\n') tmp[n - 1] = 0;
+    __android_log_write(ANDROID_LOG_INFO, "EmotionalSense", tmp);
+#endif
+}
+
+static uint64_t snap[PSP_PERF_N];
+
+static void report(int n, uint64_t dt_us) {
+    uint64_t cur[PSP_PERF_N];
+    for (int i = 0; i < PSP_PERF_N; i++) cur[i] = __atomic_load_n(&g_ctr[i], __ATOMIC_RELAXED);
+    double sec = dt_us / 1e6;
+    #define D(i) ((double)(cur[i] - snap[i]) / sec)
+    static uint64_t fr_snap, sw_snap;
+    uint64_t fr = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
+    uint64_t sum = __atomic_exchange_n(&g_frame_dt_sum, 0, __ATOMIC_RELAXED);
+    uint64_t mx = __atomic_exchange_n(&g_frame_dt_max, 0, __ATOMIC_RELAXED);
+    uint64_t gap = __atomic_exchange_n(&g_cb_gap_max, 0, __ATOMIC_RELAXED);
+    uint64_t nfr = fr - fr_snap;
+    uint64_t sw = psp_threadman_switches();
+    uint64_t ab = 0, au = 0; uint32_t lmin = 0, lmax = 0;
+    psp_audio_perf(&ab, &au, &lmin, &lmax);
+    static uint64_t ab_snap, au_snap;
+    char line[512];
+    snprintf(line, sizeof line,
+             "perf[%d]: vblank/s=%.1f switches/s=%.0f parks/s=%.0f park_to/s=%.0f baton_wake/s=%.0f "
+             "baton_useless/s=%.0f handover_wait/s=%.0f frame_ms avg=%.2f max=%.2f | "
+             "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
+             n, (double)nfr / sec, (double)(sw - sw_snap) / sec, D(PSP_PERF_PARK), D(PSP_PERF_PARK_TIMEOUT),
+             D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT),
+             nfr ? sum / 1000.0 / (double)nfr : 0.0, mx / 1000.0,
+             (double)(ab - ab_snap) / sec, (unsigned long long)au, (unsigned long long)(au - au_snap),
+             D(PSP_PERF_CB), gap / 1000.0, lmin * 1000.0 / 44100.0, lmax * 1000.0 / 44100.0);
+    #undef D
+    emit_line(line);
+    memcpy(snap, cur, sizeof snap);
+    fr_snap = fr; sw_snap = sw; ab_snap = ab; au_snap = au;
+}
+
+static void *reporter(void *arg) {
+    (void)arg;
+    uint64_t last = host_clock_us();
+    int n = 0;
+    while (!g_stop) {
+        struct timespec ts = { 0, 100 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+        uint64_t now = host_clock_us();
+        if (g_stop || now - last < 1000000u) continue;
+        n++;
+        report(n, now - last);
+        last = now;
+        if (n % 10 == 0) {
+            char top[400], line[512];
+            psp_hle_perf_top(top, sizeof top, 1, 10);
+            snprintf(line, sizeof line, "perf-top[%d] (last 10 s, calls by switches/timeouts): %s\n", n, top);
+            emit_line(line);
+        }
+    }
+    return NULL;
+}
+
+void psp_perf_start(const char *file, int force) {
+    if (g_started) return;
+    const char *e = getenv("EMOTIONALSENSE_PERF");
+    if (!force && !(e && e[0] && strcmp(e, "0"))) return;
+    g_started = 1;
+    if (file) g_file = fopen(file, "w");
+    psp_perf_on = 1;
+    emit_line("perf: on\n");
+    pthread_create(&g_thr, NULL, reporter, NULL);
+}
+
+void psp_perf_stop(void) {
+    if (!g_started) return;
+    g_stop = 1;
+    pthread_join(g_thr, NULL);
+    char top[600], line[700];
+    psp_hle_perf_top(top, sizeof top, 0, 10);
+    snprintf(line, sizeof line, "perf-top[total] calls by switches/timeouts: %s\n", top);
+    emit_line(line);
+    if (g_file) { fclose(g_file); g_file = NULL; }
+    psp_perf_on = 0;
+    g_started = 0;
+}

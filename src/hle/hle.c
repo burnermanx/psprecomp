@@ -3,6 +3,7 @@
 #include "psprecomp/hle.h"
 #include "psprecomp/log.h"
 #include "psprecomp/dispatch.h"
+#include "psprecomp/perf.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,42 @@ static psp_hle_entry g_entry[HLE_MAX];
 static psp_hle_fn    g_fn[HLE_MAX];
 static int           g_count;
 static uint64_t      g_calls[HLE_MAX];      /* per registered entry */
+
+/* Performance log: the firmware call the running host thread is inside, so a
+ * park (a CPU handover) can be charged to it. Slot HLE_MAX is "no call". */
+static __thread int  g_perf_cur = HLE_MAX;
+static uint64_t      g_perf_sw[HLE_MAX + 1], g_perf_to[HLE_MAX + 1];
+static uint64_t      g_perf_snap[HLE_MAX + 1], g_perf_snap_to[HLE_MAX + 1];
+
+void psp_hle_perf_note(int kind) {
+    uint64_t *a = kind ? g_perf_to : g_perf_sw;
+    __atomic_fetch_add(&a[g_perf_cur], 1, __ATOMIC_RELAXED);
+}
+
+/* "name=switches/timeouts ..." for the n calls with most switches (since the last
+ * delta call when `delta`). */
+void psp_hle_perf_top(char *out, size_t cap, int delta, int n) {
+    uint64_t sw[HLE_MAX + 1], to[HLE_MAX + 1];
+    for (int i = 0; i <= HLE_MAX; i++) {
+        uint64_t s = __atomic_load_n(&g_perf_sw[i], __ATOMIC_RELAXED);
+        uint64_t t = __atomic_load_n(&g_perf_to[i], __ATOMIC_RELAXED);
+        sw[i] = delta ? s - g_perf_snap[i] : s;
+        to[i] = delta ? t - g_perf_snap_to[i] : t;
+        if (delta) { g_perf_snap[i] = s; g_perf_snap_to[i] = t; }
+    }
+    size_t k = 0;
+    out[0] = 0;
+    for (int r = 0; r < n; r++) {
+        int best = -1;
+        for (int i = 0; i <= HLE_MAX; i++) if (sw[i] && (best < 0 || sw[i] > sw[best])) best = i;
+        if (best < 0) break;
+        const char *nm = best == HLE_MAX ? "(outside a call)" : g_entry[best].name ? g_entry[best].name : "?";
+        int w = snprintf(out + k, cap - k, "%s%s=%llu/%llu", r ? " " : "", nm, (unsigned long long)sw[best], (unsigned long long)to[best]);
+        if (w < 0 || (size_t)w >= cap - k) break;
+        k += (size_t)w;
+        sw[best] = 0;
+    }
+}
 
 /* Unimplemented NIDs, counted individually: "9 so far" says nothing about
  * whether one call is being made a billion times. */
@@ -189,7 +226,10 @@ void psp_hle_call(uint32_t nid) {
                         psp_cpu.r[PSP_REG_A0], psp_cpu.r[PSP_REG_A1],
                         psp_cpu.r[PSP_REG_A2], psp_cpu.r[PSP_REG_A3],
                         psp_cpu.r[PSP_REG_RA], (unsigned long long)trace_now_us());
+            int perf_prev = g_perf_cur;
+            g_perf_cur = i;
             g_fn[i]();
+            g_perf_cur = perf_prev;
             if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name);
             return;
         }

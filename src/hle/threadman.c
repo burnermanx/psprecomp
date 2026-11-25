@@ -68,6 +68,7 @@
 #include <stdlib.h>
 #if PSPRECOMP_REAL_THREADS
 #include "host_thread.h"
+#include "psprecomp/perf.h"
 #else
 #define HOST_TLS
 #endif
@@ -386,12 +387,16 @@ static void baton_acquire(void) {
     if (g_tls_depth > 0) { g_tls_depth++; return; }   /* already ours */
     host_mutex_lock(&g_baton_m);
     g_baton_waiters++;
-    while (g_baton_owned) host_cond_wait(&g_baton_cv, &g_baton_m);
+    while (g_baton_owned) {
+        host_cond_wait(&g_baton_cv, &g_baton_m);
+        if (psp_perf_on) { psp_perf_count(PSP_PERF_BATON_WAKE); if (g_baton_owned) psp_perf_count(PSP_PERF_BATON_USELESS); }
+    }
     g_baton_waiters--;
     g_baton_owned = 1;
     g_baton_takes++;
     g_tls_depth = 1;
     g_switches++;
+    if (psp_perf_on) psp_hle_perf_note(0);
     /* Whoever is holding a park open for a handover has just got what it was
      * waiting for. */
     host_cond_broadcast(&g_baton_cv);
@@ -444,6 +449,7 @@ static int cpu_wanted_locked(void) {
 static int handover_wait_locked(void) {
     uint64_t dl = host_deadline_us() + HANDOVER_CAP_US;
 
+    if (psp_perf_on) psp_perf_count(PSP_PERF_HANDOVER_WAIT);
     while (cpu_wanted_locked()) {
         if (host_cond_until(&g_baton_cv, &g_baton_m, dl)) {
             return 1;
@@ -506,11 +512,19 @@ static int park_us_timed(uint64_t timeout_us, uint64_t real_us) {
         int handed = (g_baton_takes != takes0);   /* someone ran while we were parked */
         int expired = 0;
         if (cpu_wanted_locked()) { expired = handover_wait_locked(); handed = 1; }
-        while (g_baton_owned) host_cond_wait(&g_baton_cv, &g_baton_m);
+        while (g_baton_owned) {
+            host_cond_wait(&g_baton_cv, &g_baton_m);
+            if (psp_perf_on) { psp_perf_count(PSP_PERF_BATON_WAKE); if (g_baton_owned) psp_perf_count(PSP_PERF_BATON_USELESS); }
+        }
         g_baton_owned = 1;
         g_switches++;
         host_mutex_unlock(&g_baton_m);
         g_tls_depth = depth;
+        if (psp_perf_on) {
+            psp_perf_count(PSP_PERF_PARK);
+            psp_hle_perf_note(0);
+            if (t && !woken && real_us > 0) { psp_perf_count(PSP_PERF_PARK_TIMEOUT); psp_hle_perf_note(1); }
+        }
         if (handed) g_handovers++;
         if (expired && g_handovers_expired++ == 0)
             psp_log("psprecomp: CPU handover exceeded %d ms; further expiries are counted\n",

@@ -11,6 +11,7 @@
  */
 
 #include "psprecomp/hle.h"
+#include "psprecomp/perf.h"
 #include "psprecomp/log.h"
 #include "psprecomp/render.h"
 #include "psprecomp/window.h"
@@ -384,6 +385,7 @@ static void trace_vbdt(void) {
 
 static void hle_WaitVblank(void) {
     g_vblank_count++;
+    if (psp_perf_on) psp_perf_frame();
     trace_vbdt();
     if (trace_fps_on()) trace_fps_vblank();
     if (getenv("EMOTIONALSENSE_DEBUG_FB") && (g_vblank_count % 100) == 0) {

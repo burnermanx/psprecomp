@@ -75,6 +75,9 @@ void psprecomp_audio_reset(void);
  * frame got, referenced to a full-scale int16 (dBFS). Proves the guest's BGM
  * left the guest and reached the host audio queue, never stalling it. */
 void psprecomp_audio_report(void);
+/* Totals for the performance log: blocks delivered by the guest, underruns, and the fullest/emptiest active
+ * ring in frames (0 when none is active). */
+void psp_audio_perf(uint64_t *blocks, uint64_t *underruns, uint32_t *level_min, uint32_t *level_max);
 
 #ifdef __cplusplus
 }

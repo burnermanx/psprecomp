@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <time.h>
 #include "host_clock.h"
+#include "psprecomp/perf.h"
 
 #define HIST_BINS   512        /* magnitude buckets */
 #define FULL_SCALE 32767u       /* int16 peak; dBFS reference */
@@ -136,6 +137,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
     memset(out, 0, (size_t)len);
     uint64_t now = host_now_us();
     uint32_t scene = scene_now(now);
+    if (psp_perf_on) psp_perf_audio_cb(g_last_cb_us ? now - g_last_cb_us : 0);
 
     pthread_mutex_lock(&g_lock);
     for (int ch = 0; ch < AUDIO_CHANNELS; ch++) {
@@ -235,7 +237,7 @@ static int audio_open(void) {
                 psp_log("psprecomp: SDL_OpenAudioDevice failed (%s)\n", SDL_GetError());
             } else {
                 g_dev_samples = got.samples > 0 ? got.samples : want.samples;
-                psp_log(
+                psp_report(
                         "audio: driver=%s asked %d Hz/%d frames, got %d Hz/%d frames fmt %d ch %d\n",
                         SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
                         AUDIO_OUT_FREQ, want.samples, got.freq, got.samples,
@@ -291,6 +293,25 @@ void psprecomp_audio_reset(void) {
     g_mag_sum = 0;
     g_calls = 0;
     pthread_mutex_unlock(&g_lock);
+}
+
+void psp_audio_perf(uint64_t *blocks, uint64_t *underruns, uint32_t *level_min, uint32_t *level_max) {
+    uint64_t u = 0, b = 0;
+    uint32_t lo = UINT32_MAX, hi = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int c = 0; c < AUDIO_CHANNELS; c++) {
+        audio_ring *r = &g_ring[c];
+        u += r->underruns;
+        b += r->blocks;
+        if (r->active) {
+            if (r->count < lo) lo = r->count;
+            if (r->count > hi) hi = r->count;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    *blocks = b; *underruns = u;
+    *level_min = lo == UINT32_MAX ? 0 : lo;
+    *level_max = hi;
 }
 
 void psprecomp_audio_report(void) {

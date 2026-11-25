@@ -185,6 +185,7 @@ static uint32_t                g_fb_stride;
 static int                     g_fb_fmt = 3;
 
 static int                     g_batch_has_z;
+static int                     g_batch_zwrite;   /* some draw of the batch writes depth: only then is it read back */
 static uint32_t                g_batch_zaddr;
 static int                     g_batch_zbw;
 
@@ -338,7 +339,76 @@ static uint64_t hash_full(const uint8_t *p, size_t n) {
     return h ^ (uint64_t)n;
 }
 
+static uint64_t hash_texture_data_uncached(const psp_draw_state *st);
+
+/* The hash of one texture is asked for again by every draw that uses it: about 130 per frame on
+ * the gameplay screen, 25 GB of memory read in 1,700 frames, most of it the same few textures
+ * (the 512x512 background video above all). The result only changes when the guest writes the
+ * bytes, so it is remembered per (address, format, size, swizzle) with the write stamp of its
+ * pages (mem.h, "write tracking"): an entry is exact for as long as the stamp is the one it was
+ * filled with. The value is what hash_texture_data_uncached returns, so the cache
+ * keys, the texture pack and the dumps cannot tell. EMOTIONALSENSE_TEX_HASH_CACHE=0 turns it
+ * off; EMOTIONALSENSE_TEX_HASH_CHECK=1 hashes again on every hit and counts the stale ones. */
+#define HASH_SETS 64
+#define HASH_WAYS 4
+#define HASH_CACHE (HASH_SETS * HASH_WAYS)
+typedef struct {
+    uint64_t stamp, hash;
+    uint32_t addr; int fmt, bw, h, swz;
+} hash_cache_entry;
+static hash_cache_entry g_hash_cache[HASH_CACHE];
+
+static uint32_t tex_total_bytes(const psp_draw_state *st) {
+    if (st->tex_fmt == PSP_TPSM_DXT1 || st->tex_fmt == PSP_TPSM_DXT3 || st->tex_fmt == PSP_TPSM_DXT5) {
+        uint32_t bw_blk = st->tex_bw >= 4 ? (uint32_t)st->tex_bw / 4u : 1u;
+        uint32_t h_blk  = st->tex_h  >= 4 ? (uint32_t)st->tex_h  / 4u : 1u;
+        return bw_blk * h_blk * (st->tex_fmt == PSP_TPSM_DXT1 ? 8u : 16u);
+    }
+    if (st->tex_fmt >= 0 && st->tex_fmt <= PSP_TPSM_T32) {
+        uint32_t rowb = (uint32_t)st->tex_bw * (uint32_t)TEX_BPP[st->tex_fmt] / 8u;
+        if (st->tex_swizzle && rowb < 16) rowb = 16;
+        uint32_t rows = (uint32_t)st->tex_h;
+        if (st->tex_swizzle && (rows & 7u)) rows = (rows + 7u) & ~7u;
+        return rowb * rows;
+    }
+    return 0;
+}
+
 static uint64_t hash_texture_data(const psp_draw_state *st) {
+    static int mode = -1;     /* 0 off, 1 on, 2 on and checked */
+    if (mode < 0) {
+        const char *e = getenv("EMOTIONALSENSE_TEX_HASH_CACHE");
+        mode = (e && *e == '0') ? 0 : getenv("EMOTIONALSENSE_TEX_HASH_CHECK") ? 2 : 1;
+    }
+    if (!mode) return hash_texture_data_uncached(st);
+    const uint32_t set = (((st->tex_addr >> 4) * 2654435761u) ^ ((uint32_t)st->tex_h * 40503u) ^
+                          ((uint32_t)st->tex_bw * 9973u) ^ ((uint32_t)st->tex_fmt * 31u)) >> 7 & (HASH_SETS - 1);
+    hash_cache_entry *ways = &g_hash_cache[set * HASH_WAYS];
+    const uint32_t total = tex_total_bytes(st);
+    const uint64_t stamp = total ? psp_mem_stamp(st->tex_addr, total) : UINT64_MAX;
+    if (stamp == UINT64_MAX) return hash_texture_data_uncached(st);   /* not plain guest memory: never cached */   /* not plain guest memory: never cached */
+    for (int w = 0; w < HASH_WAYS; w++) {
+        hash_cache_entry *c = &ways[w];
+        if (c->stamp == stamp && c->addr == st->tex_addr && c->fmt == st->tex_fmt &&
+            c->bw == st->tex_bw && c->h == st->tex_h && c->swz == st->tex_swizzle) {
+            if (mode == 2) {
+                static unsigned long hits, stale;
+                hits++;
+                if (hash_texture_data_uncached(st) != c->hash) stale++;
+                if (hits % 5000 == 0) psp_log("tex-hash-check: hits=%lu stale=%lu\n", hits, stale);
+            }
+            return c->hash;
+        }
+    }
+    const uint64_t hv = hash_texture_data_uncached(st);
+    static uint8_t victim[HASH_SETS];
+    hash_cache_entry *c = &ways[victim[set]++ % HASH_WAYS];
+    c->stamp = stamp; c->hash = hv; c->addr = st->tex_addr;
+    c->fmt = st->tex_fmt; c->bw = st->tex_bw; c->h = st->tex_h; c->swz = st->tex_swizzle;
+    return hv;
+}
+
+static uint64_t hash_texture_data_uncached(const psp_draw_state *st) {
     uint32_t total_bytes = 0;
     if (st->tex_fmt == PSP_TPSM_DXT1) {
         uint32_t bw_blk = st->tex_bw >= 4 ? (uint32_t)st->tex_bw / 4u : 1u;
@@ -2129,6 +2199,7 @@ static void vk_flush(void) {
         g_vbo_count = 0;
         if (g_num_tex_uploads == 0) g_tex_staging_off = 0;
         g_batch_has_z = 0;
+        g_batch_zwrite = 0;
         g_batch_zaddr = 0;
         g_batch_zbw = 0;
         g_batch_id++;
@@ -2408,7 +2479,7 @@ static void vk_flush(void) {
 
     vkCmdCopyImageToBuffer(g_cmd, g_color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            g_fb_staging_buf, 1, &col_copy);
-    if (g_batch_has_z) {
+    if (g_batch_has_z && g_batch_zwrite) {
         VkBufferImageCopy dep_copy = {
             .bufferOffset = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
@@ -2458,6 +2529,7 @@ static void vk_flush(void) {
             void *dst = psp_mem_ptr(row_addr, (uint32_t)(dx1 - dx0) * 4u);
             if (dst) {
                 memcpy(dst, g_fb_staging_ptr + y * FB_W + dx0, (size_t)(dx1 - dx0) * 4u);
+                psp_mem_note_write(row_addr, (uint32_t)(dx1 - dx0) * 4u);
             } else {
                 for (int x = dx0; x < dx1; x++)
                     psp_write32(row_addr + (uint32_t)(x - dx0) * 4u, g_fb_staging_ptr[y * FB_W + x]);
@@ -2472,12 +2544,13 @@ static void vk_flush(void) {
         }
     }
 
-    if (g_scale == 1 && g_batch_has_z && g_batch_zaddr && g_batch_zbw > 0) {
+    if (g_scale == 1 && g_batch_has_z && g_batch_zwrite && g_batch_zaddr && g_batch_zbw > 0) {
         for (int y = dy0; y < dy1; y++) {
             uint32_t row_addr = g_batch_zaddr + (uint32_t)(y * g_batch_zbw + dx0) * 2u;
             void *dst = psp_mem_ptr(row_addr, (uint32_t)(dx1 - dx0) * 2u);
             if (dst) {
                 memcpy(dst, g_zb_staging_ptr + y * FB_W + dx0, (size_t)(dx1 - dx0) * 2u);
+                psp_mem_note_write(row_addr, (uint32_t)(dx1 - dx0) * 2u);
             } else {
                 for (int x = dx0; x < dx1; x++)
                     psp_write16(row_addr + (uint32_t)(x - dx0) * 2u, g_zb_staging_ptr[y * FB_W + x]);
@@ -2490,6 +2563,7 @@ static void vk_flush(void) {
     g_num_tex_uploads = 0;
     g_tex_staging_off = 0;
     g_batch_has_z = 0;
+    g_batch_zwrite = 0;
     g_batch_zaddr = 0;
     g_batch_zbw = 0;
     g_batch_id++;
@@ -2602,6 +2676,8 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
                      ? (float)g_tex_cache[tex_slot].uv_scale : 1.0f;
 
     if (uses_z) {
+        /* the depth buffer goes back to guest memory only if a draw of the batch changed it */
+        if (st->clear ? st->clear_depth : (st->ztest && st->zwrite)) g_batch_zwrite = 1;
         g_batch_has_z = 1;
         g_batch_zaddr = st->zaddr;
         g_batch_zbw = st->zbw;

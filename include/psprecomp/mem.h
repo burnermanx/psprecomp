@@ -83,6 +83,16 @@ void psp_write16(uint32_t addr, uint16_t val);
 void psp_write32(uint32_t addr, uint32_t val);
 void psp_write_f32(uint32_t addr, float val);
 
+/* Write tracking, for host caches derived from guest memory. psp_mem_stamp(addr, len) starts
+ * counting the writes to the pages of the range and returns a stamp, or UINT64_MAX when the range
+ * is not plain guest memory. The stamp of the same range is the same for as long as nothing has
+ * written any byte of its pages (it can change without a write to the range itself, when another
+ * part of a page was written; never the other way round). Writes by the guest are seen on their
+ * own; anything that writes guest memory through a pointer from psp_mem_ptr must call
+ * psp_mem_note_write. */
+uint64_t psp_mem_stamp(uint32_t addr, uint32_t len);
+void     psp_mem_note_write(uint32_t addr, uint32_t len);
+
 /* Bulk copy into guest memory — used by the loader to place PRX segments. */
 int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len);
 int psp_mem_read_block(void *dst, uint32_t addr, uint32_t len);

@@ -14,6 +14,100 @@
 psp_memory psp_mem;
 uint64_t   psp_mem_bad_access;
 
+/* The loaded module image, for a PRX linked outside the RAM window. */
+static uint8_t *g_module;
+static uint32_t g_module_base, g_module_size;
+
+/* ---- Write tracking -------------------------------------------------------
+ *
+ * A host-side cache of something derived from guest memory (the Vulkan
+ * renderer's texture hashes) is valid until the guest writes the bytes it was
+ * derived from. Every guest store goes through psp_write8/16/32 or
+ * psp_mem_write_block, so those are the funnel; the host's own writers that go
+ * through psp_mem_ptr call psp_mem_note_write. psp_mem_stamp(addr, len) marks
+ * the pages of a range as watched and returns the sum of their write counters:
+ * the counters only grow, so the sum is the same for as long as nothing wrote
+ * the range. A store costs a byte load and a branch; only pages somebody has
+ * stamped count writes. Pages are numbered by their offset from psp_mem.ram
+ * (RAM, VRAM and scratchpad are one allocation, RAM first, so the guest's page
+ * edges are the offset's) and, after those, by their offset in the module
+ * image. */
+#define WT_ARENA_BYTES ((size_t)PSP_RAM_SIZE + PSP_VRAM_SIZE + PSP_SCRATCH_SIZE)
+#define WT_ARENA_PAGES ((uint32_t)((WT_ARENA_BYTES + 4095u) >> 12))
+#define WT_MODULE_PAGES 8192u            /* a module image beyond 32 MB is never stamped */
+#define WT_PAGES (WT_ARENA_PAGES + WT_MODULE_PAGES)
+
+static uint8_t  g_wt_watched[WT_PAGES];
+static uint32_t g_wt_count[WT_PAGES];
+
+static void wt_reset(void) {
+    memset(g_wt_watched, 0, sizeof g_wt_watched);
+    memset(g_wt_count, 0, sizeof g_wt_count);
+}
+
+/* Page id of a host pointer into guest memory; UINT32_MAX = not tracked. */
+static inline uint32_t wt_id(const uint8_t *p) {
+    size_t off = (size_t)(p - psp_mem.ram);                 /* wraps for a pointer below the arena */
+    if (off < WT_ARENA_BYTES) return (uint32_t)(off >> 12);
+    if (g_module_size) {
+        size_t m = (size_t)(p - g_module);
+        if (m < g_module_size && (m >> 12) < WT_MODULE_PAGES) return WT_ARENA_PAGES + (uint32_t)(m >> 12);
+    }
+    return UINT32_MAX;
+}
+
+/* A write of `len` bytes through host pointer p. */
+static inline void wt_write(const uint8_t *p, uint32_t len) {
+    uint32_t a = wt_id(p);
+    if (a == UINT32_MAX) return;
+    uint32_t b = wt_id(p + (len ? len - 1u : 0u));
+    if (b == UINT32_MAX || b < a) b = a;
+    for (uint32_t i = a; i <= b; i++)
+        if (g_wt_watched[i]) g_wt_count[i]++;
+}
+
+/* Bytes from `addr` to the end of the region it lies in (psp_mem_ptr's own tests); 0 = unmapped. */
+static uint32_t wt_avail(uint32_t addr) {
+    const uint32_t a = addr & PSP_ADDR_MASK;
+    if (g_module_size && a >= g_module_base && a < g_module_base + g_module_size)
+        return g_module_base + g_module_size - a;
+    if (a >= PSP_RAM_BASE && a < PSP_RAM_BASE + PSP_RAM_SIZE) return PSP_RAM_BASE + PSP_RAM_SIZE - a;
+    if ((a >= PSP_VRAM_BASE && a < 0x05000000u) || ((a & 0x3F000000u) == PSP_VRAM_BASE))
+        return PSP_VRAM_SIZE - ((a - PSP_VRAM_BASE) & (PSP_VRAM_SIZE - 1));
+    if (a >= PSP_SCRATCH_BASE && a < PSP_SCRATCH_BASE + PSP_SCRATCH_SIZE)
+        return PSP_SCRATCH_BASE + PSP_SCRATCH_SIZE - a;
+    return 0;
+}
+
+/* Visit the page ids of [addr, addr+len): in one piece, or, for a range that runs past the end of
+ * its region (VRAM wraps: the game keeps a 512x512 texture across the end), piece by piece.
+ * op 0 notes a write, op 1 stamps. Returns the stamp, or UINT64_MAX if some of it is not tracked. */
+static uint64_t wt_range(uint32_t addr, uint32_t len, int op) {
+    uint64_t sum = 0;
+    while (len) {
+        uint32_t n = wt_avail(addr);
+        if (!n) return UINT64_MAX;
+        if (n > len) n = len;
+        const uint8_t *p = (const uint8_t *)psp_mem_ptr(addr, n);
+        if (!p) return UINT64_MAX;
+        uint32_t a = wt_id(p), b = wt_id(p + (n - 1u));
+        if (a == UINT32_MAX || b == UINT32_MAX || b < a) return UINT64_MAX;
+        if (op) { for (uint32_t i = a; i <= b; i++) { g_wt_watched[i] = 1; sum += g_wt_count[i]; } }
+        else    { for (uint32_t i = a; i <= b; i++) if (g_wt_watched[i]) g_wt_count[i]++; }
+        addr += n;
+        len -= n;
+    }
+    return sum;
+}
+
+void psp_mem_note_write(uint32_t addr, uint32_t len) {
+    if (len) (void)wt_range(addr, len, 0);
+}
+
+uint64_t psp_mem_stamp(uint32_t addr, uint32_t len) {
+    return len ? wt_range(addr, len, 1) : UINT64_MAX;
+}
+
 /* Watch writes to one address. "Which code writes this word" is a question
  * that came up repeatedly and could only be answered by guessing; the write
  * path is the one place that can answer it directly. */
@@ -106,27 +200,24 @@ static void bad_access(uint32_t addr, int write, int width) {
 }
 
 int psp_mem_init(void) {
-    psp_mem.ram     = (uint8_t *)calloc(1, PSP_RAM_SIZE);
-    psp_mem.vram    = (uint8_t *)calloc(1, PSP_VRAM_SIZE);
-    psp_mem.scratch = (uint8_t *)calloc(1, PSP_SCRATCH_SIZE);
-    if (!psp_mem.ram || !psp_mem.vram || !psp_mem.scratch) {
-        psp_mem_free();
-        return -1;
-    }
+    /* One allocation, RAM first: a write is tracked by its offset from psp_mem.ram
+     * (see "Write tracking"), and the page edges of that offset are the guest's. */
+    uint8_t *arena = (uint8_t *)calloc(1, (size_t)PSP_RAM_SIZE + PSP_VRAM_SIZE + PSP_SCRATCH_SIZE);
+    if (!arena) return -1;
+    psp_mem.ram     = arena;
+    psp_mem.vram    = arena + PSP_RAM_SIZE;
+    psp_mem.scratch = arena + PSP_RAM_SIZE + PSP_VRAM_SIZE;
     psp_mem_bad_access = 0;
+    wt_reset();
     return 0;
 }
 
 void psp_mem_free(void) {
-    free(psp_mem.ram);
-    free(psp_mem.vram);
-    free(psp_mem.scratch);
+    free(psp_mem.ram);                 /* RAM, VRAM and scratchpad are one block */
     psp_mem.ram = psp_mem.vram = psp_mem.scratch = NULL;
 }
 
 /* The loaded module image, for a PRX linked outside the RAM window. */
-static uint8_t *g_module;
-static uint32_t g_module_base, g_module_size;
 
 int psp_mem_map_module(uint32_t base, uint32_t size) {
     free(g_module);
@@ -187,6 +278,7 @@ float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
     if (!p) { bad_access(addr, 1, (int)sizeof(TYPE)); return; }         \
     note_write(addr, (uint32_t)sizeof(TYPE));                    \
+    wt_write((const uint8_t *)p, (uint32_t)sizeof(TYPE));        \
     memcpy(p, &val, sizeof(TYPE));
 
 void psp_write8 (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }
@@ -198,6 +290,7 @@ int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);
     if (!p) return -1;
     memcpy(p, src, len);
+    wt_write((const uint8_t *)p, len);
     note_write(addr, len);   /* a block copy is a write too */
     return 0;
 }

@@ -24,6 +24,7 @@ void psp_perf_stop(void);               /* prints the cumulative top calls */
 
 /* Counters (call only when psp_perf_on). */
 void psp_perf_count(int which);
+void psp_perf_add(int which, uint64_t n);
 enum {
     PSP_PERF_SWITCH,        /* baton acquired by a thread that was waiting */
     PSP_PERF_PARK,          /* a guest call gave the CPU away */
@@ -32,6 +33,13 @@ enum {
     PSP_PERF_BATON_USELESS, /* ... and found the baton still taken */
     PSP_PERF_HANDOVER_WAIT, /* a parker waited for a handover */
     PSP_PERF_CB,            /* audio device callbacks */
+    PSP_PERF_VK_FLUSH,      /* renderer batches submitted (vk_flush with work) */
+    PSP_PERF_VK_FULL,       /* ... whose touched rectangle was the whole frame */
+    PSP_PERF_VK_UP_BYTES,   /* bytes copied guest -> staging (fb and z upload) */
+    PSP_PERF_VK_UP_SKIP,    /* uploads skipped: the staging already held the region */
+    PSP_PERF_VK_RB_BYTES,   /* bytes copied staging -> guest (write-back) */
+    PSP_PERF_VK_RB_SKIP,    /* write-backs skipped: nothing was drawn into the region */
+    PSP_PERF_PRESENT_BYTES, /* bytes copied for the window by psp_present */
     PSP_PERF_N
 };
 void psp_perf_frame(void);              /* once per guest vblank */

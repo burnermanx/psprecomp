@@ -30,6 +30,10 @@ void psp_perf_count(int which) {
     __atomic_fetch_add(&g_ctr[which], 1, __ATOMIC_RELAXED);
 }
 
+void psp_perf_add(int which, uint64_t n) {
+    __atomic_fetch_add(&g_ctr[which], n, __ATOMIC_RELAXED);
+}
+
 void psp_perf_frame(void) {
     uint64_t now = host_clock_us();
     if (g_frame_last_us) {
@@ -87,14 +91,17 @@ static void report(int n, uint64_t dt_us) {
     uint64_t ab = 0, au = 0; uint32_t lmin = 0, lmax = 0;
     psp_audio_perf(&ab, &au, &lmin, &lmax);
     static uint64_t ab_snap, au_snap;
-    char line[512];
+    char line[768];
     snprintf(line, sizeof line,
              "perf[%d]: vblank/s=%.1f switches/s=%.0f parks/s=%.0f park_to/s=%.0f baton_wake/s=%.0f "
              "baton_useless/s=%.0f handover_wait/s=%.0f frame_ms avg=%.2f max=%.2f | "
+             "vk flush/s=%.0f full/s=%.0f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
              "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
              n, (double)nfr / sec, (double)(sw - sw_snap) / sec, D(PSP_PERF_PARK), D(PSP_PERF_PARK_TIMEOUT),
              D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT),
              nfr ? sum / 1000.0 / (double)nfr : 0.0, mx / 1000.0,
+             D(PSP_PERF_VK_FLUSH), D(PSP_PERF_VK_FULL), D(PSP_PERF_VK_UP_BYTES) / 1048576.0, D(PSP_PERF_VK_UP_SKIP),
+             D(PSP_PERF_VK_RB_BYTES) / 1048576.0, D(PSP_PERF_VK_RB_SKIP), D(PSP_PERF_PRESENT_BYTES) / 1048576.0,
              (double)(ab - ab_snap) / sec, (unsigned long long)au, (unsigned long long)(au - au_snap),
              D(PSP_PERF_CB), gap / 1000.0, lmin * 1000.0 / 44100.0, lmax * 1000.0 / 44100.0);
     #undef D
@@ -146,6 +153,13 @@ void psp_perf_stop(void) {
     char top[600], line[700];
     psp_hle_perf_top(top, sizeof top, 0, 10);
     snprintf(line, sizeof line, "perf-top[total] calls by switches/timeouts: %s\n", top);
+    emit_line(line);
+    snprintf(line, sizeof line,
+             "perf-total: frames=%llu vk_flush=%llu full=%llu up_bytes=%llu up_skip=%llu rb_bytes=%llu rb_skip=%llu present_bytes=%llu\n",
+             (unsigned long long)g_frames, (unsigned long long)g_ctr[PSP_PERF_VK_FLUSH], (unsigned long long)g_ctr[PSP_PERF_VK_FULL],
+             (unsigned long long)g_ctr[PSP_PERF_VK_UP_BYTES], (unsigned long long)g_ctr[PSP_PERF_VK_UP_SKIP],
+             (unsigned long long)g_ctr[PSP_PERF_VK_RB_BYTES], (unsigned long long)g_ctr[PSP_PERF_VK_RB_SKIP],
+             (unsigned long long)g_ctr[PSP_PERF_PRESENT_BYTES]);
     emit_line(line);
     char th[300];
     psp_threadman_perf_threads(th, sizeof th, 8);

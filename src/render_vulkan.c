@@ -14,6 +14,7 @@
 #include "psprecomp/log.h"
 #include "psprecomp/mem.h"
 #include "psprecomp/hle.h"
+#include "psprecomp/perf.h"
 
 #ifdef PSPRECOMP_VULKAN
 
@@ -136,13 +137,49 @@ static VkRenderPass            g_render_pass;
 static VkFramebuffer           g_framebuffer;
 
 /* Host-visible buffers */
-static VkBuffer                g_fb_staging_buf;
-static VkDeviceMemory          g_fb_staging_mem;
-static uint32_t               *g_fb_staging_ptr;
+/* What a staging buffer holds, so an upload of the same guest region can be skipped (see
+ * vk_flush step 1). Valid only while the guest has not written the region since the write-back
+ * that produced it (psp_mem_stamp). Only 8888 colour: for 16-bit formats the staging keeps the
+ * unquantized GPU colour, the guest keeps the packed one, and the upload re-expands the latter. */
+typedef struct {
+    int      valid;
+    uint32_t addr, stride;
+    int      x0, y0, x1, y1;
+    uint64_t stamp;
+} stg_state;
+
+/* Two framebuffer staging slots at 1x. The guest double-buffers, so one slot always holds the
+ * frame of the other target: the next batch on it can skip the upload when the guest has not
+ * written it (stg_state, vk_flush step 1). Slot 0 is the only one at N > 1 (the scaled frame for
+ * the window). */
+typedef struct {
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    uint32_t      *ptr;
+    int            coh;
+    VkDeviceSize   alloc;
+    stg_state      stg;
+    uint64_t       used;
+} fb_slot;
+static fb_slot  g_fbs[2];
+static int      g_fb_nslots = 1;
+static uint64_t g_fb_clock;
+#define g_fb_staging_buf g_fbs[0].buf
+#define g_fb_staging_mem g_fbs[0].mem
+#define g_fb_staging_ptr g_fbs[0].ptr
+#define g_fb_coh         g_fbs[0].coh
+#define g_fb_alloc       g_fbs[0].alloc
 
 static VkBuffer                g_zb_staging_buf;
 static VkDeviceMemory          g_zb_staging_mem;
 static uint16_t               *g_zb_staging_ptr;
+
+/* Staging the CPU reads back (fb, z): cached memory, maybe not coherent (then every CPU read is
+ * preceded by an invalidate and every CPU write followed by a flush). */
+static int                     g_zb_coh = 1, g_vbo_coh = 1, g_tex_coh = 1;
+static VkDeviceSize            g_zb_alloc;
+/* nonCoherentAtomSize is a power of two the spec caps at 256: ranges rounded to 256 are valid for any device. */
+static const VkDeviceSize g_atom = 256;
 
 static VkBuffer                g_vbo_buf;
 static VkDeviceMemory          g_vbo_mem;
@@ -197,6 +234,52 @@ static int                     g_dirty_x1, g_dirty_y1;
 
 static void vk_flush(void);
 
+static stg_state g_stg_z;
+static int g_upload_skip = -1;     /* EMOTIONALSENSE_UPLOAD_SKIP=0 turns it off */
+static int g_upload_check;         /* EMOTIONALSENSE_UPLOAD_CHECK=1: compare every skipped upload with guest memory */
+
+static uint64_t stg_stamp(uint32_t addr, uint32_t stride, int bpp, int x0, int y0, int x1, int y1) {
+    uint32_t start = addr + (uint32_t)(y0 * (int)stride + x0) * (uint32_t)bpp;
+    uint32_t len = (uint32_t)((y1 - y0 - 1) * (int)stride + (x1 - x0)) * (uint32_t)bpp;
+    return psp_mem_stamp(start, len);
+}
+
+static int stg_can_skip(const stg_state *st, uint32_t addr, uint32_t stride, int bpp,
+                        int x0, int y0, int x1, int y1) {
+    if (!st->valid || st->addr != addr || st->stride != stride) return 0;
+    if (st->x0 != x0 || st->y0 != y0 || st->x1 != x1 || st->y1 != y1) return 0;
+    uint64_t now = stg_stamp(addr, stride, bpp, x0, y0, x1, y1);
+    return now != UINT64_MAX && now == st->stamp;
+}
+
+static void stg_record(stg_state *st, uint32_t addr, uint32_t stride, int bpp, int x0, int y0, int x1, int y1) {
+    uint64_t sp = stg_stamp(addr, stride, bpp, x0, y0, x1, y1);
+    st->valid = sp != UINT64_MAX;
+    st->addr = addr; st->stride = stride;
+    st->x0 = x0; st->y0 = y0; st->x1 = x1; st->y1 = y1;
+    st->stamp = sp;
+}
+
+/* Debug check: the staging must equal the guest region it claims to hold. */
+static void stg_verify(const char *what, const void *staging, int staging_bpp, uint32_t addr, uint32_t stride,
+                       int bpp, int x0, int y0, int x1, int y1) {
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            uint32_t a = addr + (uint32_t)(y * (int)stride + x) * (uint32_t)bpp;
+            uint32_t want = bpp == 4 ? psp_read32(a) : psp_read16(a);
+            uint32_t got = staging_bpp == 4 ? ((const uint32_t *)staging)[y * FB_W + x]
+                                            : ((const uint16_t *)staging)[y * FB_W + x];
+            if (want != got) {
+                psp_log("upload-check: %s staging differs from guest at (%d,%d) addr 0x%08X: guest 0x%x staging 0x%x\n",
+                        what, x, y, a, want, got);
+                psp_report("upload-check: %s staging differs from guest at (%d,%d) addr 0x%08X: guest 0x%x staging 0x%x\n",
+                           what, x, y, a, want, got);
+                return;
+            }
+        }
+    }
+}
+
 /* ---- Memory & Buffer helpers --------------------------------------------- */
 
 static int find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) {
@@ -209,9 +292,13 @@ static int find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) {
     return -1;
 }
 
-static int create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
-                         VkMemoryPropertyFlags props, VkBuffer *out_buf,
-                         VkDeviceMemory *out_mem, void **out_ptr) {
+/* cpu_reads: the CPU reads this buffer (fb, z write-back, window). Those prefer HOST_CACHED even
+ * without HOST_COHERENT: uncached/write-combined memory makes CPU reads very slow on mobile GPUs
+ * (Adreno, Mali). Buffers the CPU only writes keep the old choice. EMOTIONALSENSE_STAGING_CACHED=0
+ * restores the old choice everywhere. */
+static int create_buffer(const char *name, VkDeviceSize size, VkBufferUsageFlags usage,
+                         VkMemoryPropertyFlags props, int cpu_reads, VkBuffer *out_buf,
+                         VkDeviceMemory *out_mem, void **out_ptr, int *out_coherent, VkDeviceSize *out_alloc) {
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
@@ -222,9 +309,25 @@ static int create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
 
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(g_dev, *out_buf, &req);
+    const char *e = getenv("EMOTIONALSENSE_STAGING_CACHED");
+    int allow_nc = cpu_reads && !(e && e[0] == '0');
     int mt = find_mem_type(req.memoryTypeBits, props | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt < 0 && allow_nc)
+        mt = find_mem_type(req.memoryTypeBits,
+                           (props & ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (mt < 0) mt = find_mem_type(req.memoryTypeBits, props);
     if (mt < 0) return -1;
+    VkMemoryPropertyFlags got = g_mem_props.memoryTypes[mt].propertyFlags;
+    if (out_coherent) *out_coherent = (got & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? 1 : 0;
+    /* EMOTIONALSENSE_STAGING_SYNC=1: flush/invalidate even on coherent memory (valid, only slower),
+     * to exercise the non-coherent path on a machine that has none. */
+    { const char *fs = getenv("EMOTIONALSENSE_STAGING_SYNC");
+      if (out_coherent && cpu_reads && fs && fs[0] && fs[0] != '0') *out_coherent = 0; }
+    if (out_alloc) *out_alloc = req.size;
+    psp_report("vulkan: buffer %-8s %8llu bytes -> memory type %d (flags 0x%x%s%s)\n", name,
+               (unsigned long long)size, mt, got,
+               (got & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " cached" : " uncached",
+               (got & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " coherent" : " NOT coherent");
 
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -237,6 +340,24 @@ static int create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
         if (vkMapMemory(g_dev, *out_mem, 0, size, 0, out_ptr) != VK_SUCCESS) return -1;
     }
     return 0;
+}
+
+/* Flush (CPU wrote) or invalidate (CPU is about to read) bytes [off, off+len) of a non-coherent
+ * mapping, rounded out to nonCoherentAtomSize. No-op on coherent memory. */
+static void sync_range(VkDeviceMemory mem, VkDeviceSize alloc, int coherent, int invalidate,
+                       VkDeviceSize off, VkDeviceSize len) {
+    if (coherent || len == 0) return;
+    VkDeviceSize a = g_atom ? g_atom : 1;
+    VkDeviceSize b = off & ~(a - 1);
+    VkDeviceSize e = (off + len + a - 1) & ~(a - 1);
+    VkMappedMemoryRange r = {
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = mem,
+        .offset = b,
+        .size = e >= alloc ? VK_WHOLE_SIZE : e - b
+    };
+    if (invalidate) vkInvalidateMappedMemoryRanges(g_dev, 1, &r);
+    else vkFlushMappedMemoryRanges(g_dev, 1, &r);
 }
 
 static int create_image(uint32_t w, uint32_t h, VkFormat fmt,
@@ -1874,6 +1995,15 @@ static int vk_init_inner(void) {
 VkPhysicalDeviceProperties chosen_props;
     vkGetPhysicalDeviceProperties(g_phys, &chosen_props);
     vkGetPhysicalDeviceMemoryProperties(g_phys, &g_mem_props);
+    psp_report("vulkan: memory types (%u):\n", g_mem_props.memoryTypeCount);
+    for (uint32_t i = 0; i < g_mem_props.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags f = g_mem_props.memoryTypes[i].propertyFlags;
+        psp_report("  type %u heap %u flags 0x%x:%s%s%s%s\n", i, g_mem_props.memoryTypes[i].heapIndex, f,
+                   f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? " DEVICE_LOCAL" : "",
+                   f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? " HOST_VISIBLE" : "",
+                   f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? " HOST_COHERENT" : "",
+                   f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? " HOST_CACHED" : "");
+    }
 
     VkPhysicalDeviceFeatures avail_feats;
     vkGetPhysicalDeviceFeatures(g_phys, &avail_feats);
@@ -2029,20 +2159,33 @@ VkPhysicalDeviceProperties chosen_props;
 
     /* Buffers */
     VkMemoryPropertyFlags host_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (create_buffer((uint32_t)(VW * VH) * 4u,
+    if (create_buffer("fb", (uint32_t)(VW * VH) * 4u,
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      host_props, &g_fb_staging_buf, &g_fb_staging_mem, (void **)&g_fb_staging_ptr) != 0 ||
-        create_buffer((uint32_t)(VW * VH) * 2u,
+                      host_props, 1, &g_fb_staging_buf, &g_fb_staging_mem, (void **)&g_fb_staging_ptr,
+                      &g_fb_coh, &g_fb_alloc) != 0 ||
+        create_buffer("z", (uint32_t)(VW * VH) * 2u,
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      host_props, &g_zb_staging_buf, &g_zb_staging_mem, (void **)&g_zb_staging_ptr) != 0 ||
-        create_buffer(MAX_VBO_VERTS * sizeof(vk_vertex),
+                      host_props, 1, &g_zb_staging_buf, &g_zb_staging_mem, (void **)&g_zb_staging_ptr,
+                      &g_zb_coh, &g_zb_alloc) != 0 ||
+        create_buffer("vbo", MAX_VBO_VERTS * sizeof(vk_vertex),
                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                      host_props, &g_vbo_buf, &g_vbo_mem, (void **)&g_vbo_ptr) != 0 ||
-        create_buffer(TEX_STAGING_SIZE,
+                      host_props, 0, &g_vbo_buf, &g_vbo_mem, (void **)&g_vbo_ptr, &g_vbo_coh, NULL) != 0 ||
+        create_buffer("tex", TEX_STAGING_SIZE,
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                      host_props, &g_tex_staging_buf, &g_tex_staging_mem, (void **)&g_tex_staging_ptr) != 0) {
+                      host_props, 0, &g_tex_staging_buf, &g_tex_staging_mem, (void **)&g_tex_staging_ptr,
+                      &g_tex_coh, NULL) != 0) {
         g_vk_failed = 1;
         return -1;
+    }
+
+    g_fb_nslots = 1;
+    if (g_scale == 1) {
+        int ok = create_buffer("fb2", (uint32_t)(VW * VH) * 4u,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               host_props, 1, &g_fbs[1].buf, &g_fbs[1].mem, (void **)&g_fbs[1].ptr,
+                               &g_fbs[1].coh, &g_fbs[1].alloc) == 0;
+        if (ok) g_fb_nslots = 2;
+        else psp_report("vulkan: second framebuffer staging not available, uploads are not skipped across targets\n");
     }
 
     /* Sampler & Descriptors */
@@ -2179,6 +2322,7 @@ VkPhysicalDeviceProperties chosen_props;
         vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
     }
 
+    g_fbs[0].stg.valid = g_fbs[1].stg.valid = g_stg_z.valid = 0;
     g_vk_inited = 1;
     psp_report("render: Vulkan backend initialized on %s\n", chosen_props.deviceName);
     return 0;
@@ -2219,29 +2363,58 @@ static void vk_flush(void) {
     if (dx1 > FB_W) dx1 = FB_W;
     if (dy1 > FB_H) dy1 = FB_H;
     if (dx0 >= dx1 || dy0 >= dy1) { dx0 = dy0 = dx1 = dy1 = 0; }
+    int skip_fb = 0, skip_z = 0;
+    if (g_upload_skip < 0) {
+        const char *e = getenv("EMOTIONALSENSE_UPLOAD_SKIP");
+        g_upload_skip = !(e && e[0] == '0');
+        e = getenv("EMOTIONALSENSE_UPLOAD_CHECK");
+        g_upload_check = e && e[0] && e[0] != '0';
+    }
+    /* Pick the staging slot: the one that already holds this target, else the least recently used. */
+    fb_slot *F = &g_fbs[0];
+    if (g_scale == 1 && g_fb_nslots > 1) {
+        int hit = -1;
+        if (g_upload_skip && g_fb_fmt == 3 && dx0 < dx1)
+            for (int i = 0; i < g_fb_nslots; i++)
+                if (stg_can_skip(&g_fbs[i].stg, g_fb_addr, g_fb_stride, 4, dx0, dy0, dx1, dy1)) { hit = i; break; }
+        F = &g_fbs[hit >= 0 ? hit : (g_fbs[0].used <= g_fbs[1].used ? 0 : 1)];
+        if (hit < 0) F->stg.valid = 0;
+    }
+    F->used = ++g_fb_clock;
     if (g_scale > 1) {
         dx0 = dy0 = dx1 = dy1 = 0;
     } else if (g_fb_fmt == 3) {
+        if (g_upload_skip && dx0 < dx1 && stg_can_skip(&F->stg, g_fb_addr, g_fb_stride, 4, dx0, dy0, dx1, dy1)) {
+            skip_fb = 1;
+            if (g_upload_check)
+                stg_verify("fb", F->ptr, 4, g_fb_addr, g_fb_stride, 4, dx0, dy0, dx1, dy1);
+        } else
         for (int y = dy0; y < dy1; y++) {
             uint32_t row_addr = g_fb_addr + (uint32_t)(y * (int)g_fb_stride + dx0) * 4u;
             const void *src = psp_mem_ptr(row_addr, (uint32_t)(dx1 - dx0) * 4u);
             if (src) {
-                memcpy(g_fb_staging_ptr + y * FB_W + dx0, src, (size_t)(dx1 - dx0) * 4u);
+                memcpy(F->ptr + y * FB_W + dx0, src, (size_t)(dx1 - dx0) * 4u);
             } else {
                 for (int x = dx0; x < dx1; x++)
-                    g_fb_staging_ptr[y * FB_W + x] = psp_read32(row_addr + (uint32_t)(x - dx0) * 4u);
+                    F->ptr[y * FB_W + x] = psp_read32(row_addr + (uint32_t)(x - dx0) * 4u);
             }
         }
     } else {
         for (int y = dy0; y < dy1; y++) {
             uint32_t row_addr = g_fb_addr + (uint32_t)(y * (int)g_fb_stride + dx0) * 2u;
             for (int x = dx0; x < dx1; x++)
-                g_fb_staging_ptr[y * FB_W + x] = psp_color_expand(psp_read16(row_addr + (uint32_t)(x - dx0) * 2u), g_fb_fmt);
+                F->ptr[y * FB_W + x] = psp_color_expand(psp_read16(row_addr + (uint32_t)(x - dx0) * 2u), g_fb_fmt);
         }
     }
 
     /* 2. Upload current guest VRAM depth buffer if used */
     if (g_scale == 1 && g_batch_has_z && g_batch_zaddr && g_batch_zbw > 0) {
+        if (g_upload_skip > 0 && dx0 < dx1 &&
+            stg_can_skip(&g_stg_z, g_batch_zaddr, (uint32_t)g_batch_zbw, 2, dx0, dy0, dx1, dy1)) {
+            skip_z = 1;
+            if (g_upload_check)
+                stg_verify("z", g_zb_staging_ptr, 2, g_batch_zaddr, (uint32_t)g_batch_zbw, 2, dx0, dy0, dx1, dy1);
+        } else
         for (int y = dy0; y < dy1; y++) {
             uint32_t row_addr = g_batch_zaddr + (uint32_t)(y * g_batch_zbw + dx0) * 2u;
             const void *src = psp_mem_ptr(row_addr, (uint32_t)(dx1 - dx0) * 2u);
@@ -2252,6 +2425,23 @@ static void vk_flush(void) {
                     g_zb_staging_ptr[y * FB_W + x] = psp_read16(row_addr + (uint32_t)(x - dx0) * 2u);
             }
         }
+    }
+
+    int have_rect = dx0 < dx1 && dy0 < dy1;
+    if (have_rect) {
+        VkDeviceSize fo = ((VkDeviceSize)dy0 * FB_W + dx0) * 4u, fe = ((VkDeviceSize)(dy1 - 1) * FB_W + dx1) * 4u;
+        if (!skip_fb) sync_range(F->mem, F->alloc, F->coh, 0, fo, fe - fo);
+        if (g_batch_has_z && !skip_z)
+            sync_range(g_zb_staging_mem, g_zb_alloc, g_zb_coh, 0, fo / 2, (fe - fo) / 2);
+    }
+    if (psp_perf_on) {
+        psp_perf_count(PSP_PERF_VK_FLUSH);
+        if (dx0 == 0 && dy0 == 0 && dx1 == FB_W && dy1 == FB_H) psp_perf_count(PSP_PERF_VK_FULL);
+        uint64_t px = have_rect ? (uint64_t)(dx1 - dx0) * (uint64_t)(dy1 - dy0) : 0;
+        psp_perf_add(PSP_PERF_VK_UP_BYTES, (skip_fb ? 0 : px * (g_fb_fmt == 3 ? 4u : 2u)) +
+                     (g_scale == 1 && g_batch_has_z && !skip_z ? px * 2u : 0u));
+        if (skip_fb) psp_perf_count(PSP_PERF_VK_UP_SKIP);
+        if (skip_z) psp_perf_count(PSP_PERF_VK_UP_SKIP);
     }
 
     /* 3. Record command buffer */
@@ -2334,7 +2524,7 @@ static void vk_flush(void) {
     vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre_barriers);
 
-    vkCmdCopyBufferToImage(g_cmd, g_fb_staging_buf, g_color_img,
+    vkCmdCopyBufferToImage(g_cmd, F->buf, g_color_img,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &col_copy);
 
     if (g_batch_has_z) {
@@ -2478,7 +2668,7 @@ static void vk_flush(void) {
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, post_barriers);
 
     vkCmdCopyImageToBuffer(g_cmd, g_color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           g_fb_staging_buf, 1, &col_copy);
+                           F->buf, 1, &col_copy);
     if (g_batch_has_z && g_batch_zwrite) {
         VkBufferImageCopy dep_copy = {
             .bufferOffset = 0,
@@ -2518,6 +2708,18 @@ static void vk_flush(void) {
         }
     }
 
+    if (have_rect && g_scale == 1) {
+        VkDeviceSize fo = ((VkDeviceSize)dy0 * FB_W + dx0) * 4u, fe = ((VkDeviceSize)(dy1 - 1) * FB_W + dx1) * 4u;
+        sync_range(F->mem, F->alloc, F->coh, 1, fo, fe - fo);
+        if (g_batch_has_z && g_batch_zwrite)
+            sync_range(g_zb_staging_mem, g_zb_alloc, g_zb_coh, 1, fo / 2, (fe - fo) / 2);
+    }
+    if (psp_perf_on && have_rect && g_scale == 1) {
+        uint64_t px = (uint64_t)(dx1 - dx0) * (uint64_t)(dy1 - dy0);
+        psp_perf_add(PSP_PERF_VK_RB_BYTES, px * (g_fb_fmt == 3 ? 4u : 2u) +
+                     (g_batch_has_z && g_batch_zwrite ? px * 2u : 0u));
+    }
+
     /* 5. Write the touched region back to guest VRAM. Only at 1x: at N > 1
      * the frame stays in the scaled target and reaches the window through
      * vk_frame() instead of a downsampled copy in guest memory. */
@@ -2528,11 +2730,11 @@ static void vk_flush(void) {
             uint32_t row_addr = g_fb_addr + (uint32_t)(y * (int)g_fb_stride + dx0) * 4u;
             void *dst = psp_mem_ptr(row_addr, (uint32_t)(dx1 - dx0) * 4u);
             if (dst) {
-                memcpy(dst, g_fb_staging_ptr + y * FB_W + dx0, (size_t)(dx1 - dx0) * 4u);
+                memcpy(dst, F->ptr + y * FB_W + dx0, (size_t)(dx1 - dx0) * 4u);
                 psp_mem_note_write(row_addr, (uint32_t)(dx1 - dx0) * 4u);
             } else {
                 for (int x = dx0; x < dx1; x++)
-                    psp_write32(row_addr + (uint32_t)(x - dx0) * 4u, g_fb_staging_ptr[y * FB_W + x]);
+                    psp_write32(row_addr + (uint32_t)(x - dx0) * 4u, F->ptr[y * FB_W + x]);
             }
         }
     } else {
@@ -2540,7 +2742,7 @@ static void vk_flush(void) {
             uint32_t row_addr = g_fb_addr + (uint32_t)(y * (int)g_fb_stride + dx0) * 2u;
             for (int x = dx0; x < dx1; x++)
                 psp_write16(row_addr + (uint32_t)(x - dx0) * 2u,
-                            (uint16_t)color_pack(g_fb_staging_ptr[y * FB_W + x], g_fb_fmt));
+                            (uint16_t)color_pack(F->ptr[y * FB_W + x], g_fb_fmt));
         }
     }
 
@@ -2556,6 +2758,19 @@ static void vk_flush(void) {
                     psp_write16(row_addr + (uint32_t)(x - dx0) * 2u, g_zb_staging_ptr[y * FB_W + x]);
             }
         }
+    }
+
+    /* What the staging holds now (see stg_state). The GPU copy back rewrote the whole fb staging, so
+     * without a rectangle or off 8888 it is unknown; the z staging only changes in a batch with z. */
+    if (g_scale == 1 && have_rect && g_fb_fmt == 3)
+        stg_record(&F->stg, g_fb_addr, g_fb_stride, 4, dx0, dy0, dx1, dy1);
+    else
+        F->stg.valid = 0;
+    if (g_batch_has_z) {
+        if (g_scale == 1 && have_rect && g_batch_zaddr && g_batch_zbw > 0)
+            stg_record(&g_stg_z, g_batch_zaddr, (uint32_t)g_batch_zbw, 2, dx0, dy0, dx1, dy1);
+        else
+            g_stg_z.valid = 0;
     }
 
     g_num_cmds = 0;
@@ -2832,6 +3047,7 @@ static void vk_copy_frame(void) {
     };
     vkQueueSubmit(g_queue, 1, &si, g_fence);
     vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
+    sync_range(g_fb_staging_mem, g_fb_alloc, g_fb_coh, 1, 0, (VkDeviceSize)VW * VH * 4u);
 }
 
 static void vk_present(void) {

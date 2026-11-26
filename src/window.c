@@ -462,7 +462,15 @@ static int present_main(void *arg) {
         /* Present only when the guest produced a frame (or the window changed),
          * so the screen rate never paces the game. */
         uint32_t prev_seq = snap_seq;
-        int fresh = psp_display_snapshot(g_px, &snap_seq);
+        /* With an overlay the frame is copied straight onto the overlay's scratch buffer below (one
+         * copy of 0.5 MB per presented frame less than keeping a clean g_px as well). */
+        int fresh;
+        if (g_overlay) {
+            const uint32_t cur = psp_display_seq();
+            fresh = !(cur & 1) && cur != snap_seq;
+        } else {
+            fresh = psp_display_snapshot(g_px, &snap_seq);
+        }
         int dirty = atomic_exchange(&g_dirty, 0) || fresh;
         if (dirty) {
             int fw, fh;
@@ -483,13 +491,13 @@ static int present_main(void *arg) {
             SDL_RenderClear(ren);
             const uint32_t *src = g_px;
             if (g_overlay) {
-                /* Draw on a copy: a redraw without a new frame would otherwise
+                /* Draw on a copy of the newest frame: a redraw without a new frame would otherwise
                  * blend the overlay over its own previous result. */
                 if (!g_px_ov) g_px_ov = (uint32_t *)malloc(sizeof g_px);
                 if (g_px_ov) {
-                    memcpy(g_px_ov, g_px, (size_t)tex_w * (size_t)tex_h * 4);
+                    psp_display_copy_latest(g_px_ov, &snap_seq);
+                    src = g_px_ov;      /* the overlay returns 0 when it left the frame as it was */
                     if (g_overlay(g_px_ov, tex_w, tex_h)) {
-                        src = g_px_ov;
                         /* EMOTIONALSENSE_OVERLAY_SHOT=<file.ppm>: keep the first
                          * overlaid frame (a test aid: the compositor is not
                          * capturable from a script). */
@@ -529,6 +537,8 @@ static int present_main(void *arg) {
                             }
                         }
                     }
+                } else {
+                    psp_display_snapshot(g_px, &snap_seq);   /* no scratch buffer: show the frame without the overlay */
                 }
             }
             SDL_UpdateTexture(tex, NULL, src, tex_w * 4);   /* 0xAABBGGRR == ABGR8888 */

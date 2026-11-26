@@ -150,6 +150,12 @@ int      psp_display_read(uint32_t *out);
  * updates *seq when a new frame was copied. `out` must hold w*h pixels of
  * 0xAABBGGRR, with w and h from psp_display_size(). */
 int      psp_display_snapshot(uint32_t *out, uint32_t *seq);
+/* The sequence number of the newest published frame (odd: a copy is in progress), and a copy of
+ * the newest frame whatever `*seq` was (the same seqlock retry); `*seq` gets the copied frame's
+ * number. For a presenter that draws every frame onto its own scratch copy and so needs no
+ * second buffer of the clean frame. */
+uint32_t psp_display_seq(void);
+void     psp_display_copy_latest(uint32_t *out, uint32_t *seq);
 /* Sleep until a frame newer than `seq` is published, or `ms` pass. */
 void     psp_display_wait_snapshot(uint32_t seq, unsigned ms);
 /* Size of the last completed frame: 480x272, or the backend's internal

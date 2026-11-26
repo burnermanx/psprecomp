@@ -11,6 +11,7 @@
  */
 
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include "psprecomp/hle.h"
 #include "psprecomp/perf.h"
@@ -135,6 +136,7 @@ static void snap_capture(void) {
         atomic_store_explicit(&g_snap_seq, s + 1, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
         memcpy(g_snap, fpx, (size_t)fw * (size_t)fh * 4u);
+        if (psp_perf_on) psp_perf_add(PSP_PERF_PRESENT_BYTES, (uint64_t)fw * (uint64_t)fh * 4u);
         g_snap_us = psp_host_mono_us();
         if (trace_fps_on()) g_snap_hash = hash_px(g_snap, (size_t)fw * (size_t)fh);
         atomic_store_explicit(&g_snap_seq, s + 2, memory_order_release);
@@ -149,6 +151,7 @@ static void snap_capture(void) {
     atomic_store_explicit(&g_snap_seq, s + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     psp_display_read(g_snap);
+    if (psp_perf_on) psp_perf_add(PSP_PERF_PRESENT_BYTES, (uint64_t)g_snap_w * (uint64_t)g_snap_h * 4u);
     g_snap_us = psp_host_mono_us();
     if (trace_fps_on()) g_snap_hash = hash_px(g_snap, (size_t)g_snap_w * (size_t)g_snap_h);
     atomic_store_explicit(&g_snap_seq, s + 2, memory_order_release);
@@ -160,6 +163,23 @@ uint64_t psp_display_snap_us(void) { return g_snap_us; }
 
 void psp_display_size(int *w, int *h) { *w = g_snap_w; *h = g_snap_h; }
 
+uint32_t psp_display_seq(void) { return atomic_load_explicit(&g_snap_seq, memory_order_acquire); }
+
+void psp_display_copy_latest(uint32_t *out, uint32_t *seq) {
+    for (;;) {
+        uint32_t s1 = atomic_load_explicit(&g_snap_seq, memory_order_acquire);
+        if ((s1 & 1) || !g_snap) {      /* a copy is in progress (a few hundred us): wait it out */
+            if (!g_snap) return;
+            sched_yield();
+            continue;
+        }
+        memcpy(out, g_snap, (size_t)g_snap_w * (size_t)g_snap_h * 4u);
+        if (psp_perf_on) psp_perf_add(PSP_PERF_PRESENT_BYTES, (uint64_t)g_snap_w * (uint64_t)g_snap_h * 4u);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&g_snap_seq, memory_order_acquire) == s1) { *seq = s1; return; }
+    }
+}
+
 int psp_display_snapshot(uint32_t *out, uint32_t *seq) {
     for (;;) {
         uint32_t s1 = atomic_load_explicit(&g_snap_seq, memory_order_acquire);
@@ -167,6 +187,7 @@ int psp_display_snapshot(uint32_t *out, uint32_t *seq) {
         if (s1 & 1) return 0;          /* copy in progress; try next loop */
         if (!g_snap) return 0;
         memcpy(out, g_snap, (size_t)g_snap_w * (size_t)g_snap_h * 4u);
+        if (psp_perf_on) psp_perf_add(PSP_PERF_PRESENT_BYTES, (uint64_t)g_snap_w * (uint64_t)g_snap_h * 4u);
         atomic_thread_fence(memory_order_acquire);
         uint32_t s2 = atomic_load_explicit(&g_snap_seq, memory_order_acquire);
         if (s1 == s2) { *seq = s1; return 1; }

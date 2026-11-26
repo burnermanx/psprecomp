@@ -145,6 +145,17 @@ extern int psp_render_bga_smooth;
  * bilinear. For comparing the two, and for looking for seams at 2x and up. */
 extern int psp_render_tex_filter;
 
+/* Direct present (Vulkan backend; see window.h and docs/technical.md). `wanted`: the window should be
+ * a Vulkan window (EMOTIONALSENSE_VK_PRESENT=direct|copy, default direct on Android). `live`: the
+ * swapchain path is in use, so the frame is on the GPU and only a capture reads it back. `present`
+ * is the presenter thread's call: 0 shown, 1 nothing yet, -1 not now (retry); `refit` says the
+ * window changed size. `suspend` gives up the surface (Android, app in the background). */
+int psp_render_direct_wanted(void);
+int psp_render_direct_live(void);
+int psp_render_direct_present(int refit);
+void psp_render_direct_suspend(void);
+const char *psp_render_present_name(void);   /* "direct" or "copy" */
+
 /* The presented frame at internal resolution, or -1 if the backend has none
  * (then psp_display_read() is the way to get the 480x272 frame). */
 int psp_render_frame(const uint32_t **px, int *w, int *h);

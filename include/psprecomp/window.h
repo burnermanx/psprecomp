@@ -69,8 +69,28 @@ void psp_window_set_overlay(psp_overlay_fn fn);
  * captures carry the overlay). Returns what the overlay returned, 0 without an overlay. */
 int psp_window_overlay_apply(uint32_t *px, int w, int h);
 
+/* An overlay that reads the frame it draws on (it patches what the game drew) says so here: while
+ * it returns nonzero the direct present (below) reads the frame back for it. Overlays that only draw
+ * over the frame need no such help. */
+typedef int (*psp_overlay_needs_fn)(void);
+void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn);
+int psp_window_overlay_needs_frame(void);
+
 /* Drawable height in pixels, or 0 when there is no window. */
 int psp_window_height(void);
+
+/* Direct present (Vulkan renderer, round 38d). The window can be created as a Vulkan window; the
+ * renderer then makes its own surface and swapchain on it and the presenter thread asks it to show
+ * each frame (psp_render_direct_present), so the frame never goes through host memory. Whether the
+ * window is one is decided before it exists (psp_render_direct_wanted); the renderer reports back
+ * with psp_window_direct_state: 1 it is attached, -1 it is not (the window then falls back to the
+ * SDL renderer). */
+int psp_window_vk_flagged(void);                                 /* the window is a Vulkan window */
+int psp_window_vk_extensions(const char **names, unsigned *n);   /* in: room, out: count; 0 on success */
+const char *psp_window_vk_error(void);
+int psp_window_vk_surface(void *vk_instance, uint64_t *vk_surface);   /* 0 on success */
+void psp_window_vk_drawable(int *w, int *h);
+void psp_window_direct_state(int state);
 
 /* The kind of controller that last pressed something, for a host that names the
  * buttons: 0 none yet, 1 Xbox, 2 PlayStation, 3 Switch, 4 Steam Deck. XInput (Windows)

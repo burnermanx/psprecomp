@@ -3,6 +3,7 @@
 #include "psprecomp/window.h"
 #include "psprecomp/log.h"
 #include "psprecomp/hle.h"
+#include "psprecomp/render.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -255,6 +256,14 @@ void psp_window_set_start_mode(int mode) { (void)mode; }
 void psp_window_set_touch_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint32_t triggers) {
     (void)buttons; (void)lx; (void)ly; (void)triggers;
 }
+void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
+int psp_window_overlay_needs_frame(void) { return 0; }
+int psp_window_vk_flagged(void) { return 0; }
+int psp_window_vk_extensions(const char **names, unsigned *n) { (void)names; (void)n; return -1; }
+const char *psp_window_vk_error(void) { return "this window is not an SDL window"; }
+int psp_window_vk_surface(void *inst, uint64_t *surf) { (void)inst; (void)surf; return -1; }
+void psp_window_vk_drawable(int *w, int *h) { *w = 0; *h = 0; }
+void psp_window_direct_state(int state) { (void)state; }
 
 #elif defined(PSPRECOMP_SDL2)
 
@@ -264,6 +273,7 @@ void psp_window_set_touch_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint32
  * the game. */
 
 #include <SDL.h>
+#include <SDL_vulkan.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -423,13 +433,55 @@ static _Atomic uint32_t g_touch_triggers;
 static atomic_int g_touch_lx = 128;
 static atomic_int g_touch_ly = 128;
 static psp_overlay_fn g_overlay;
+static psp_overlay_needs_fn g_overlay_needs;
 static uint32_t *g_px_ov;           /* scratch copy the overlay draws on */
+static int g_vk_window;             /* created as a Vulkan window (direct present asked for) */
+static atomic_int g_direct_state;   /* what the renderer said: 0 not yet, 1 swapchain attached, -1 not available */
+static char g_vk_err[256];
 
 /* Owns the SDL renderer: copies the guest's newest frame to the screen. It
  * blocks in SDL_RenderPresent (vsync) without holding up anything else. */
+static int present_direct(void) {
+    uint32_t snap_seq = 0;
+    while (!atomic_load(&g_closed)) {
+#ifdef __ANDROID__
+        if (atomic_load(&g_paused)) {
+            psp_render_direct_suspend();      /* the window and its surface go away with the activity */
+            SDL_Delay(16);
+            continue;
+        }
+#endif
+        /* Present only when the guest produced a frame (or the window changed), so the screen rate
+         * never paces the game; sleep on the condition until one of those happens. */
+        const uint32_t cur = psp_display_seq();
+        const int fresh = cur != snap_seq;
+        const int refit = atomic_exchange(&g_refit, 0);
+        if (atomic_exchange(&g_dirty, 0) || fresh || refit) {
+            snap_seq = cur;
+            if (psp_render_direct_present(refit) < 0) {
+                /* no surface right now (just back from the background, a minimised window): later */
+                if (refit) atomic_store(&g_refit, 1);
+                atomic_store(&g_dirty, 1);
+                SDL_Delay(20);
+                continue;
+            }
+        }
+        psp_display_wait_snapshot(snap_seq, 100);
+    }
+    return 0;
+}
+
 static int present_main(void *arg) {
     (void)arg;
     SDL_Window *win = g_win;
+    if (g_vk_window) {
+        /* A Vulkan window: the renderer starts after the window and says whether it can present on it. */
+        atomic_store(&g_present_state, 1);
+        while (!atomic_load(&g_closed) && atomic_load(&g_direct_state) == 0) SDL_Delay(2);
+        if (atomic_load(&g_closed)) return 0;
+        if (atomic_load(&g_direct_state) > 0) return present_direct();
+        psp_log("window: no direct present, using the SDL renderer\n");
+    }
     const char *vsync = getenv("EMOTIONALSENSE_VSYNC");
     Uint32 rflags = SDL_RENDERER_ACCELERATED;
     if (!(vsync && vsync[0] == '0')) rflags |= SDL_RENDERER_PRESENTVSYNC;
@@ -441,7 +493,8 @@ static int present_main(void *arg) {
                                                SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h) : NULL;
     if (!tex) {
         psp_log("psprecomp: cannot open a window: %s\n", SDL_GetError());
-        atomic_store(&g_present_state, -1);
+        if (g_vk_window) atomic_store(&g_closed, 1);     /* the window was already reported open */
+        else atomic_store(&g_present_state, -1);
         return 1;
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");          /* nearest: crisp pixels */
@@ -554,9 +607,9 @@ static int present_main(void *arg) {
                 fflush(tp);
             }
         }
-        /* Woken when the guest publishes a frame; 8 ms at most, for g_dirty,
-         * g_refit and g_closed (set by the window thread). */
-        psp_display_wait_snapshot(snap_seq, 8);
+        /* Woken when the guest publishes a frame, or by the window thread when it sets g_dirty,
+         * g_refit or g_closed (psp_display_wake); the timeout is only a safety net. */
+        psp_display_wait_snapshot(snap_seq, 100);
     }
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
@@ -701,16 +754,29 @@ static int window_main(void *arg) {
             if (g_scale < 1) g_scale = 1;
         }
     }
+    /* The direct present needs a Vulkan window (decided by the renderer's policy, before it starts);
+     * if SDL cannot make one the window is an ordinary one and the SDL renderer shows the frame. */
+    int want_vk = psp_render_direct_wanted();
 #ifdef __ANDROID__
     SDL_Window *win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        W * g_scale, H * g_scale,
-                                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
+                                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI | (want_vk ? SDL_WINDOW_VULKAN : 0));
+    if (!win && want_vk) {
+        psp_log("window: a Vulkan window could not be created (%s); using an ordinary one\n", SDL_GetError());
+        want_vk = 0;
+        win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W * g_scale, H * g_scale,
+                               SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
+    }
 #else
     const int start_fs = want_fullscreen_at_start();
+    const Uint32 wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (start_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     SDL_Window *win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       W * g_scale, H * g_scale,
-                                       SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                                       (start_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+                                       W * g_scale, H * g_scale, wflags | (want_vk ? SDL_WINDOW_VULKAN : 0));
+    if (!win && want_vk) {
+        psp_log("window: a Vulkan window could not be created (%s); using an ordinary one\n", SDL_GetError());
+        want_vk = 0;
+        win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W * g_scale, H * g_scale, wflags);
+    }
     if (win && g_icon) {
         SDL_Surface *is = SDL_CreateRGBSurfaceWithFormatFrom(g_icon, g_icon_w, g_icon_h, 32, g_icon_w * 4,
                                                              SDL_PIXELFORMAT_RGBA32);
@@ -718,6 +784,14 @@ static int window_main(void *arg) {
     }
 #endif
     g_win = win;
+    g_vk_window = win && want_vk;
+    atomic_store(&g_direct_state, 0);
+    if (g_vk_window) {
+        /* No SDL renderer to ask: the drawable size comes from the Vulkan side of the window. */
+        int dw = 0, dh = 0;
+        SDL_Vulkan_GetDrawableSize(win, &dw, &dh);
+        atomic_store(&g_win_h, dh);
+    }
     if (win) {
         SDL_DisplayMode dm;
         if (SDL_GetDesktopDisplayMode(SDL_GetWindowDisplayIndex(win), &dm) == 0) atomic_store(&g_desk_h, dm.h);
@@ -788,18 +862,21 @@ static int window_main(void *arg) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {
-            case SDL_QUIT: atomic_store(&g_closed, 1); break;
+            case SDL_QUIT: atomic_store(&g_closed, 1); psp_display_wake(); break;
 #ifdef __ANDROID__
             case SDL_APP_WILLENTERBACKGROUND:
                 atomic_store(&g_paused, 1);
+                psp_display_wake();
                 break;
             case SDL_APP_DIDENTERFOREGROUND:
                 atomic_store(&g_paused, 0);
                 atomic_store(&g_refit, 1);
                 atomic_store(&g_dirty, 1);
+                psp_display_wake();
                 break;
             case SDL_APP_TERMINATING:
                 atomic_store(&g_closed, 1);
+                psp_display_wake();
                 break;
 #endif
             case SDL_WINDOWEVENT:
@@ -812,6 +889,7 @@ static int window_main(void *arg) {
                                     is_fullscreen(win) ? " (full screen)" : " (window)");
                     }
                     atomic_store(&g_dirty, 1);
+                    psp_display_wake();
                 }
                 break;
             case SDL_CONTROLLERDEVICEADDED:
@@ -892,6 +970,7 @@ static int window_main(void *arg) {
         SDL_Delay(1);
     }
     atomic_store(&g_closed, 1);
+    psp_display_wake();
     SDL_WaitThread(pt, NULL);
     for (int i = 0; i < MAX_PADS; i++) if (gcs[i]) SDL_GameControllerClose(gcs[i]);
     SDL_DestroyWindow(win);
@@ -912,10 +991,45 @@ int psp_window_start(const char *title, int scale) {
 
 int psp_window_closed(void) { return atomic_load(&g_closed) != 0; }
 
-void psp_window_request_close(void) { atomic_store(&g_closed, 1); }
+void psp_window_request_close(void) { atomic_store(&g_closed, 1); psp_display_wake(); }
 int psp_window_take_escape(void) { return atomic_exchange(&g_esc, 0); }
 void psp_window_set_overlay(psp_overlay_fn fn) { g_overlay = fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { return g_overlay ? g_overlay(px, w, h) : 0; }
+void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { g_overlay_needs = fn; }
+int psp_window_overlay_needs_frame(void) { return g_overlay_needs ? g_overlay_needs() : 0; }
+
+int psp_window_vk_flagged(void) { return g_vk_window; }
+const char *psp_window_vk_error(void) { return g_vk_err[0] ? g_vk_err : "no error"; }
+
+int psp_window_vk_extensions(const char **names, unsigned *n) {
+    unsigned c = 0;
+    if (!g_vk_window || !g_win) return -1;
+    if (!SDL_Vulkan_GetInstanceExtensions(g_win, &c, NULL) || c > *n ||
+        !SDL_Vulkan_GetInstanceExtensions(g_win, &c, names)) {
+        snprintf(g_vk_err, sizeof g_vk_err, "%s", SDL_GetError());
+        return -1;
+    }
+    *n = c;
+    return 0;
+}
+
+int psp_window_vk_surface(void *inst, uint64_t *surf) {
+    VkSurfaceKHR s = 0;
+    if (!g_vk_window || !g_win) return -1;
+    if (!SDL_Vulkan_CreateSurface(g_win, (VkInstance)inst, &s)) {
+        snprintf(g_vk_err, sizeof g_vk_err, "%s", SDL_GetError());
+        return -1;
+    }
+    *surf = (uint64_t)(uintptr_t)s;
+    return 0;
+}
+
+void psp_window_vk_drawable(int *w, int *h) {
+    *w = *h = 0;
+    if (g_vk_window && g_win) SDL_Vulkan_GetDrawableSize(g_win, w, h);
+}
+
+void psp_window_direct_state(int state) { atomic_store(&g_direct_state, state); }
 
 /* Height the picture is shown at, for --internal-scale auto. Under gamescope a
  * window is stretched by the compositor to its output, so the output's height
@@ -948,6 +1062,14 @@ int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (v
 
 int psp_window_height(void) { return 0; }
 int psp_window_pad_kind(void) { return 0; }
+void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
+int psp_window_overlay_needs_frame(void) { return 0; }
+int psp_window_vk_flagged(void) { return 0; }
+int psp_window_vk_extensions(const char **names, unsigned *n) { (void)names; (void)n; return -1; }
+const char *psp_window_vk_error(void) { return "this window is not an SDL window"; }
+int psp_window_vk_surface(void *inst, uint64_t *surf) { (void)inst; (void)surf; return -1; }
+void psp_window_vk_drawable(int *w, int *h) { *w = 0; *h = 0; }
+void psp_window_direct_state(int state) { (void)state; }
 void psp_window_set_touch_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint32_t triggers) {
     (void)buttons; (void)lx; (void)ly; (void)triggers;
 }

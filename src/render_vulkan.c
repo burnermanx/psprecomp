@@ -26,6 +26,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <pthread.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -233,6 +234,18 @@ static int                     g_dirty_x0 = FB_W, g_dirty_y0 = FB_H;
 static int                     g_dirty_x1, g_dirty_y1;
 
 static void vk_flush(void);
+
+/* One queue, several threads: the guest's batches and publish, the presenter's blit and present
+ * (vk_present_impl.h). Everything that submits or presents holds g_q_lock; g_dp_lock keeps the
+ * presenter's whole frame apart from a shutdown or a suspend. */
+static pthread_mutex_t g_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_dp_lock = PTHREAD_MUTEX_INITIALIZER;
+static VkResult qsubmit(const VkSubmitInfo *si, VkFence f) {
+    pthread_mutex_lock(&g_q_lock);
+    VkResult r = vkQueueSubmit(g_queue, 1, si, f);
+    pthread_mutex_unlock(&g_q_lock);
+    return r;
+}
 
 static stg_state g_stg_z;
 static int g_upload_skip = -1;     /* EMOTIONALSENSE_UPLOAD_SKIP=0 turns it off */
@@ -1856,6 +1869,8 @@ static void vk_report_libs(const char *stage) {
 #endif
 }
 
+#include "vk_present_impl.h"
+
 static void vk_report_instance(void) {
     uint32_t ver = 0;
     PFN_vkVoidFunction pf = vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
@@ -1891,8 +1906,9 @@ static void vk_report_instance(void) {
             o += (size_t)snprintf(names + o, sizeof names - o, "%s%s", i ? " " : "", ep[i].extensionName);
         psp_report("  extensions: %s\n", names);
     }
-    psp_report("vulkan: instance extensions requested: none; surface/swapchain: not used (the renderer draws "
-               "offscreen and SDL presents the frame)\n");
+    if (!g_direct_req)
+        psp_report("vulkan: instance extensions requested: none; surface/swapchain: not used (the renderer draws "
+                   "offscreen and SDL presents the frame)\n");
 }
 
 static int vk_init_inner(void);
@@ -1903,6 +1919,8 @@ static int vk_init(int width, int height) {
     if (g_vk_inited) return 0;
     if (g_vk_failed) return -1;
     psp_report("vulkan: start\n");
+    g_direct_req = psp_window_vk_flagged() && dp_policy();
+    psp_report("vulkan: present path asked for: %s\n", g_direct_req ? "direct (swapchain on the window)" : "copy (frame read back, drawn by SDL)");
 #if !defined(_WIN32)
     /* This renderer draws offscreen and never presents through Vulkan, so the implicit layers that
      * hook presentation (the Gamescope WSI layer of the Steam Deck's Game Mode, Steam's overlay and
@@ -1911,7 +1929,9 @@ static int vk_init(int width, int height) {
      * instance; EMOTIONALSENSE_VK_LAYERS=1 leaves the environment as it is. */
     {
         const char *keep = getenv("EMOTIONALSENSE_VK_LAYERS");
-        if (keep && *keep && strcmp(keep, "0")) {
+        if (g_direct_req) {
+            psp_report("vulkan: implicit layers left as the environment has them (direct present)\n");
+        } else if (keep && *keep && strcmp(keep, "0")) {
             psp_report("vulkan: implicit layers left as the environment has them (EMOTIONALSENSE_VK_LAYERS)\n");
         } else {
             setenv("DISABLE_GAMESCOPE_WSI", "1", 1);
@@ -1933,6 +1953,8 @@ static int vk_init(int width, int height) {
     } else {
         psp_report("vulkan: started\n");
     }
+    /* The window is waiting to hear whether the swapchain path exists (window.c). */
+    if (psp_window_vk_flagged()) psp_window_direct_state(r == 0 && g_direct_live ? 1 : -1);
     return r;
 }
 
@@ -1950,8 +1972,28 @@ static int vk_init_inner(void) {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app
     };
+    /* The direct present needs the window system's surface extensions on the instance. */
+    const char *dp_exts[16];
+    unsigned dp_next = 16;
+    if (g_direct_req) {
+        if (psp_window_vk_extensions(dp_exts, &dp_next) != 0 || dp_next == 0) {
+            psp_report("vulkan: direct present: the window gave no instance extensions (%s)\n", psp_window_vk_error());
+            g_direct_req = 0;
+        } else {
+            ici.enabledExtensionCount = dp_next;
+            ici.ppEnabledExtensionNames = dp_exts;
+            for (unsigned i = 0; i < dp_next; i++) psp_report("vulkan: instance extension %s\n", dp_exts[i]);
+        }
+    }
     {
         int r = vkCreateInstance(&ici, NULL, &g_inst);
+        if (r != VK_SUCCESS && g_direct_req) {
+            psp_report("vulkan: vkCreateInstance with the surface extensions -> %s (%d); trying without\n", vk_res_name(r), r);
+            g_direct_req = 0;
+            ici.enabledExtensionCount = 0;
+            ici.ppEnabledExtensionNames = NULL;
+            r = vkCreateInstance(&ici, NULL, &g_inst);
+        }
         psp_report("vulkan: vkCreateInstance -> %s (%d)\n", vk_res_name(r), r);
         vk_report_libs("after vkCreateInstance");
         if (r != VK_SUCCESS) {
@@ -2015,10 +2057,50 @@ VkPhysicalDeviceProperties chosen_props;
     if (qcount > 32) qcount = 32;
     vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &qcount, qprops);
     g_qfam = 0;
-    for (uint32_t i = 0; i < qcount; i++) {
-        if (qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-            g_qfam = i;
-            break;
+    /* The direct present wants a graphics family that can present to the window's surface (a
+     * throw-away surface answers that); and the device must have VK_KHR_swapchain. */
+    const char *dev_exts[1] = { "VK_KHR_swapchain" };
+    uint32_t dev_next = 0;
+    if (g_direct_req) {
+        uint64_t ts = 0;
+        int fam = -1;
+        if (psp_window_vk_surface(g_inst, &ts) != 0 || !ts) {
+            psp_report("vulkan: direct present: no surface from the window (%s)\n", psp_window_vk_error());
+        } else {
+            VkSurfaceKHR tsurf = (VkSurfaceKHR)(uintptr_t)ts;
+            for (uint32_t i = 0; i < qcount && fam < 0; i++) {
+                VkBool32 can = VK_FALSE;
+                if ((qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                    vkGetPhysicalDeviceSurfaceSupportKHR(g_phys, i, tsurf, &can) == VK_SUCCESS && can) fam = (int)i;
+            }
+            vkDestroySurfaceKHR(g_inst, tsurf, NULL);
+        }
+        uint32_t ne = 0;
+        int has_sc = 0;
+        vkEnumerateDeviceExtensionProperties(g_phys, NULL, &ne, NULL);
+        if (ne) {
+            VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne, sizeof *ep);
+            if (ep) {
+                vkEnumerateDeviceExtensionProperties(g_phys, NULL, &ne, ep);
+                for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, "VK_KHR_swapchain")) has_sc = 1;
+                free(ep);
+            }
+        }
+        if (fam >= 0 && has_sc) {
+            g_qfam = (uint32_t)fam;
+            dev_next = 1;
+            g_direct_ok = 1;
+        } else {
+            psp_report("vulkan: direct present: not possible on this device (present-capable graphics family: %s, VK_KHR_swapchain: %s)\n",
+                       fam >= 0 ? "yes" : "no", has_sc ? "yes" : "no");
+        }
+    }
+    if (!g_direct_ok) {
+        for (uint32_t i = 0; i < qcount; i++) {
+            if (qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                g_qfam = i;
+                break;
+            }
         }
     }
 
@@ -2036,6 +2118,8 @@ VkPhysicalDeviceProperties chosen_props;
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &dqci,
+        .enabledExtensionCount = dev_next,
+        .ppEnabledExtensionNames = dev_exts,
         .pEnabledFeatures = &req_feats
     };
     g_step = "vkCreateDevice";
@@ -2097,6 +2181,16 @@ VkPhysicalDeviceProperties chosen_props;
                      VK_IMAGE_ASPECT_DEPTH_BIT, &g_depth_img, &g_depth_mem, &g_depth_view) != 0) {
         g_vk_failed = 1;
         return -1;
+    }
+
+    if (g_direct_ok) {
+        if (dp_init_resources() != 0) {
+            psp_report("vulkan: direct present: its resources could not be created; using the copy path\n");
+            g_direct_ok = 0;
+        } else {
+            g_resident = 1;      /* the frame stays on the GPU: no staging upload, no write-back to guest VRAM */
+            psp_report("vulkan: direct present ready (frame resident on the GPU, %dx%d)\n", VW, VH);
+        }
     }
 
     /* RenderPass */
@@ -2179,7 +2273,7 @@ VkPhysicalDeviceProperties chosen_props;
     }
 
     g_fb_nslots = 1;
-    if (g_scale == 1) {
+    if (!RESIDENT) {
         int ok = create_buffer("fb2", (uint32_t)(VW * VH) * 4u,
                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                host_props, 1, &g_fbs[1].buf, &g_fbs[1].mem, (void **)&g_fbs[1].ptr,
@@ -2277,8 +2371,8 @@ VkPhysicalDeviceProperties chosen_props;
     g_dummy_white_slot = queue_solid_texture(0, 0xFFFFFFFFu);
     g_dummy_magenta_slot = queue_solid_texture(1, 0xFFFF00FFu);
 
-    if (g_scale > 1) {
-        /* At N > 1 the target is never re-uploaded, so it enters the render
+    if (RESIDENT) {
+        /* A resident target is never re-uploaded, so it enters the render
          * pass in COLOR_ATTACHMENT_OPTIMAL from the first frame on. */
         VkCommandBufferBeginInfo cbbi = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2318,12 +2412,13 @@ VkPhysicalDeviceProperties chosen_props;
             .commandBufferCount = 1,
             .pCommandBuffers = &g_cmd
         };
-        vkQueueSubmit(g_queue, 1, &si, g_fence);
+        qsubmit(&si, g_fence);
         vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
     }
 
     g_fbs[0].stg.valid = g_fbs[1].stg.valid = g_stg_z.valid = 0;
     g_vk_inited = 1;
+    if (g_direct_ok) __atomic_store_n(&g_direct_live, 1, __ATOMIC_RELEASE);
     psp_report("render: Vulkan backend initialized on %s\n", chosen_props.deviceName);
     return 0;
 }
@@ -2331,7 +2426,10 @@ VkPhysicalDeviceProperties chosen_props;
 static void vk_shutdown(void) {
     if (!g_vk_inited) return;
     vk_flush();
+    dp_shutdown();
+    pthread_mutex_lock(&g_q_lock);
     vkDeviceWaitIdle(g_dev);
+    pthread_mutex_unlock(&g_q_lock);
     g_vk_inited = 0;
 }
 
@@ -2372,7 +2470,7 @@ static void vk_flush(void) {
     }
     /* Pick the staging slot: the one that already holds this target, else the least recently used. */
     fb_slot *F = &g_fbs[0];
-    if (g_scale == 1 && g_fb_nslots > 1) {
+    if (!RESIDENT && g_fb_nslots > 1) {
         int hit = -1;
         if (g_upload_skip && g_fb_fmt == 3 && dx0 < dx1)
             for (int i = 0; i < g_fb_nslots; i++)
@@ -2381,7 +2479,7 @@ static void vk_flush(void) {
         if (hit < 0) F->stg.valid = 0;
     }
     F->used = ++g_fb_clock;
-    if (g_scale > 1) {
+    if (RESIDENT) {
         dx0 = dy0 = dx1 = dy1 = 0;
     } else if (g_fb_fmt == 3) {
         if (g_upload_skip && dx0 < dx1 && stg_can_skip(&F->stg, g_fb_addr, g_fb_stride, 4, dx0, dy0, dx1, dy1)) {
@@ -2408,7 +2506,7 @@ static void vk_flush(void) {
     }
 
     /* 2. Upload current guest VRAM depth buffer if used */
-    if (g_scale == 1 && g_batch_has_z && g_batch_zaddr && g_batch_zbw > 0) {
+    if (!RESIDENT && g_batch_has_z && g_batch_zaddr && g_batch_zbw > 0) {
         if (g_upload_skip > 0 && dx0 < dx1 &&
             stg_can_skip(&g_stg_z, g_batch_zaddr, (uint32_t)g_batch_zbw, 2, dx0, dy0, dx1, dy1)) {
             skip_z = 1;
@@ -2439,7 +2537,7 @@ static void vk_flush(void) {
         if (dx0 == 0 && dy0 == 0 && dx1 == FB_W && dy1 == FB_H) psp_perf_count(PSP_PERF_VK_FULL);
         uint64_t px = have_rect ? (uint64_t)(dx1 - dx0) * (uint64_t)(dy1 - dy0) : 0;
         psp_perf_add(PSP_PERF_VK_UP_BYTES, (skip_fb ? 0 : px * (g_fb_fmt == 3 ? 4u : 2u)) +
-                     (g_scale == 1 && g_batch_has_z && !skip_z ? px * 2u : 0u));
+                     (!RESIDENT && g_batch_has_z && !skip_z ? px * 2u : 0u));
         if (skip_fb) psp_perf_count(PSP_PERF_VK_UP_SKIP);
         if (skip_z) psp_perf_count(PSP_PERF_VK_UP_SKIP);
     }
@@ -2496,7 +2594,7 @@ static void vk_flush(void) {
         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 }
     };
-    if (g_scale == 1) {
+    if (!RESIDENT) {
     VkImageMemoryBarrier pre_barriers[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2638,7 +2736,7 @@ static void vk_flush(void) {
 
     /* 3d. Copy attachments back to staging. Only at 1x: at N > 1 the frame
      * reaches the window through vk_copy_frame() at present time. */
-    if (g_scale == 1) {
+    if (!RESIDENT) {
     VkImageMemoryBarrier post_barriers[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2697,7 +2795,7 @@ static void vk_flush(void) {
         .commandBufferCount = 1,
         .pCommandBuffers = &g_cmd
     };
-    vkQueueSubmit(g_queue, 1, &si, g_fence);
+    qsubmit(&si, g_fence);
     vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
 
     if (g_query_pool && query_used) {
@@ -2708,13 +2806,13 @@ static void vk_flush(void) {
         }
     }
 
-    if (have_rect && g_scale == 1) {
+    if (have_rect && !RESIDENT) {
         VkDeviceSize fo = ((VkDeviceSize)dy0 * FB_W + dx0) * 4u, fe = ((VkDeviceSize)(dy1 - 1) * FB_W + dx1) * 4u;
         sync_range(F->mem, F->alloc, F->coh, 1, fo, fe - fo);
         if (g_batch_has_z && g_batch_zwrite)
             sync_range(g_zb_staging_mem, g_zb_alloc, g_zb_coh, 1, fo / 2, (fe - fo) / 2);
     }
-    if (psp_perf_on && have_rect && g_scale == 1) {
+    if (psp_perf_on && have_rect && !RESIDENT) {
         uint64_t px = (uint64_t)(dx1 - dx0) * (uint64_t)(dy1 - dy0);
         psp_perf_add(PSP_PERF_VK_RB_BYTES, px * (g_fb_fmt == 3 ? 4u : 2u) +
                      (g_batch_has_z && g_batch_zwrite ? px * 2u : 0u));
@@ -2723,7 +2821,7 @@ static void vk_flush(void) {
     /* 5. Write the touched region back to guest VRAM. Only at 1x: at N > 1
      * the frame stays in the scaled target and reaches the window through
      * vk_frame() instead of a downsampled copy in guest memory. */
-    if (g_scale > 1) {
+    if (RESIDENT) {
         /* nothing to write back */
     } else if (g_fb_fmt == 3) {
         for (int y = dy0; y < dy1; y++) {
@@ -2746,7 +2844,7 @@ static void vk_flush(void) {
         }
     }
 
-    if (g_scale == 1 && g_batch_has_z && g_batch_zwrite && g_batch_zaddr && g_batch_zbw > 0) {
+    if (!RESIDENT && g_batch_has_z && g_batch_zwrite && g_batch_zaddr && g_batch_zbw > 0) {
         for (int y = dy0; y < dy1; y++) {
             uint32_t row_addr = g_batch_zaddr + (uint32_t)(y * g_batch_zbw + dx0) * 2u;
             void *dst = psp_mem_ptr(row_addr, (uint32_t)(dx1 - dx0) * 2u);
@@ -2762,12 +2860,12 @@ static void vk_flush(void) {
 
     /* What the staging holds now (see stg_state). The GPU copy back rewrote the whole fb staging, so
      * without a rectangle or off 8888 it is unknown; the z staging only changes in a batch with z. */
-    if (g_scale == 1 && have_rect && g_fb_fmt == 3)
+    if (!RESIDENT && have_rect && g_fb_fmt == 3)
         stg_record(&F->stg, g_fb_addr, g_fb_stride, 4, dx0, dy0, dx1, dy1);
     else
         F->stg.valid = 0;
     if (g_batch_has_z) {
-        if (g_scale == 1 && have_rect && g_batch_zaddr && g_batch_zbw > 0)
+        if (!RESIDENT && have_rect && g_batch_zaddr && g_batch_zbw > 0)
             stg_record(&g_stg_z, g_batch_zaddr, (uint32_t)g_batch_zbw, 2, dx0, dy0, dx1, dy1);
         else
             g_stg_z.valid = 0;
@@ -2998,7 +3096,7 @@ static void vk_finish(void) {
 /* Copy the scaled target to the host-visible staging buffer, once per
  * presented frame. Only the window and captures read it. */
 static void vk_copy_frame(void) {
-    if (!g_vk_inited || g_scale <= 1) return;
+    if (!g_vk_inited || !RESIDENT) return;
     VkCommandBufferBeginInfo cbbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
@@ -3045,20 +3143,22 @@ static void vk_copy_frame(void) {
         .commandBufferCount = 1,
         .pCommandBuffers = &g_cmd
     };
-    vkQueueSubmit(g_queue, 1, &si, g_fence);
+    qsubmit(&si, g_fence);
     vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
     sync_range(g_fb_staging_mem, g_fb_alloc, g_fb_coh, 1, 0, (VkDeviceSize)VW * VH * 4u);
 }
 
 static void vk_present(void) {
     vk_flush();
-    vk_copy_frame();
+    if (g_direct_live) dp_publish_front();   /* the window shows it from the GPU; no copy to host memory */
+    else vk_copy_frame();
 }
 
 /* The frame at internal resolution, for the window and for captures. At 1x
  * the frame also lives in guest VRAM, so the caller can use either. */
 static int vk_frame(const uint32_t **px, int *w, int *h) {
-    if (!g_vk_inited || g_scale <= 1) return -1;
+    if (!g_vk_inited || !RESIDENT) return -1;
+    if (g_direct_live) vk_copy_frame();      /* a capture or a trace asked: read the frame back now */
     *px = g_fb_staging_ptr;
     *w = VW;
     *h = VH;

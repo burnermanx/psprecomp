@@ -7,6 +7,18 @@ the time, and none were added afterwards.
 
 ### Unreleased
 
+- **Vulkan: direct present.** The window can be a Vulkan window (`SDL_WINDOW_VULKAN`) and the renderer presents on it through
+  its own swapchain: the frame is copied on the GPU into a front image and blitted into the swapchain (aspect kept, whole
+  multiples when they fit), the host overlay is drawn over it as an alpha texture uploaded only when it changes (an overlay that
+  patches the frame is read back for as long as it is up). Nothing goes through host memory, and the colour target is the only
+  copy of the frame at every scale (no 1x upload from or write-back to guest VRAM). `EMOTIONALSENSE_VK_PRESENT=direct|copy`
+  (default `direct` on Android, `copy` elsewhere, where nothing changes); any failure falls back to the copy path. One queue lock
+  covers submits and presents. New API: `psp_render_direct_*`, `psp_window_vk_*`, `psp_window_set_overlay_needs_frame`,
+  `psp_display_wake`; `vk_wsi.h` (surface, swapchain and a few transfer calls), `shaders/present.*`.
+- **Presenter: no timed polling.** It sleeps on the snapshot condition for up to 100 ms (was 8) and the window thread wakes it when
+  it sets a flag (resize, expose, pause, close).
+- Performance log: `present=` mode, frames shown per second, presenter time per frame, overlay read-backs.
+
 - **POSIX: monotonic time base.** `host_deadline_us()` and `host_clock_us()` read `CLOCK_MONOTONIC`
   (they read `CLOCK_REALTIME`, against the comment and unlike the QPC clock on Windows), so
   guest time, frame pacing and the audio grid do not follow a step of the system clock.

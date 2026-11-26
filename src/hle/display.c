@@ -121,9 +121,21 @@ void psp_display_wait_snapshot(uint32_t seq, unsigned ms) {
     pthread_mutex_unlock(&g_snap_m);
 }
 
+/* Wake the presenter for a reason of its own (a resize, the window closing). */
+void psp_display_wake(void) { snap_notify(); }
+
 static void snap_capture(void) {
     const uint32_t *fpx;
     int fw, fh;
+    if (psp_render_direct_live() && !trace_fps_on()) {
+        /* The frame is on the GPU and the presenter shows it from there: nothing to copy, only the
+         * news that there is a new one (a capture reads it back when it asks, psp_render_frame). */
+        uint32_t s = atomic_load_explicit(&g_snap_seq, memory_order_relaxed);
+        g_snap_us = psp_host_mono_us();
+        atomic_store_explicit(&g_snap_seq, s + 2, memory_order_release);
+        snap_notify();
+        return;
+    }
     if (psp_render_frame(&fpx, &fw, &fh) == 0) {
         if (fw != g_snap_w || fh != g_snap_h) {
             uint32_t *n = realloc(g_snap, (size_t)fw * (size_t)fh * 4u);

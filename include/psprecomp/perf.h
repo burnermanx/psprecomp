@@ -40,6 +40,10 @@ enum {
     PSP_PERF_VK_RB_BYTES,   /* bytes copied staging -> guest (write-back) */
     PSP_PERF_VK_RB_SKIP,    /* write-backs skipped: nothing was drawn into the region */
     PSP_PERF_PRESENT_BYTES, /* bytes copied for the window by psp_present */
+    PSP_PERF_PRESENTS,      /* frames shown by the direct present */
+    PSP_PERF_PRESENT_US,    /* ... time the presenter spent on them (acquire, vsync wait, submit) */
+    PSP_PERF_PRESENT_WAIT_US, /* ... of which waiting: fences, acquire, the present call */
+    PSP_PERF_OVERLAY_RB,    /* frames read back from the GPU for an overlay that patches the frame */
     PSP_PERF_N
 };
 void psp_perf_frame(void);              /* once per guest vblank */

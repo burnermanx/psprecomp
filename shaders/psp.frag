@@ -5,7 +5,7 @@
  * `flags` is defined by render_vulkan.c next to vk_push_constants; keep the
  * two in sync.
  *
- * Sampling is done with texelFetch and explicit wrapping so that the software
+ * Sampling is done with texelFetch (at 1x; above 1x bilinear uses the sampler, see sample_hw) and explicit wrapping so that the software
  * backend (src/render.c tex_sample) and this shader agree texel for texel.
  * The sampler's own filter is deliberately unused: bilinear is spelled out
  * here because the wrap mode has to be applied per tap. */
@@ -32,6 +32,7 @@ const uint F_ALPHA    = 128u;
 const uint F_DOUBLE   = 256u;
 const uint F_ATEST    = 512u;
 const uint F_BILINEAR = 8192u;
+const uint F_HWLINEAR = 16384u;   /* with F_BILINEAR: the sampler's LINEAR filter (above 1x) */
 
 /* Wrap one tap coordinate. Clamp and power-of-two mirror are the only modes
  * the GE has. */
@@ -84,6 +85,18 @@ ivec4 sample_bilinear(vec2 uv) {
     return ivec4(floor(top + (bot - top) * f.y + 0.5));
 }
 
+/* Bilinear by the sampler (only above 1x, where the software renderer cannot be the
+ * reference). The linear sampler repeats, which for a power-of-two size is the same as
+ * `& (w-1)`; clamp is done here by pulling the coordinate to the centres of the edge
+ * texels, which is what clamp-to-edge does. Differs from sample_bilinear by rounding
+ * only (the sampler weights have 8 fractional bits). */
+ivec4 sample_hw(vec2 uv) {
+    vec2 sz = vec2(pc.tex_w, pc.tex_h);
+    if ((pc.flags & F_CLAMP_U) != 0u) uv.x = clamp(uv.x, 0.5, sz.x - 0.5);
+    if ((pc.flags & F_CLAMP_V) != 0u) uv.y = clamp(uv.y, 0.5, sz.y - 0.5);
+    return ivec4(clamp(texture(tex, uv / sz) * 255.0 + 0.5, 0.0, 255.0));
+}
+
 /* Texture function: combine the texel `t` with the fragment colour `c`.
  * Mirrors src/render.c tex_combine. */
 ivec4 combine(ivec4 t, ivec4 c) {
@@ -132,8 +145,10 @@ void main() {
     bool textured = (pc.flags & F_CLEAR) == 0u &&
                     (pc.flags & F_TEX) != 0u && pc.tex_w > 0 && pc.tex_h > 0;
     if (textured) {
-        ivec4 t = ((pc.flags & F_BILINEAR) != 0u) ? sample_bilinear(v_uv)
-                                                  : tap(ivec2(floor(v_uv)));
+        ivec4 t;
+        if ((pc.flags & F_BILINEAR) == 0u)       t = tap(ivec2(floor(v_uv)));
+        else if ((pc.flags & F_HWLINEAR) != 0u)  t = sample_hw(v_uv);
+        else                                     t = sample_bilinear(v_uv);
         outc = clamp(combine(t, c), ivec4(0), ivec4(255));
     }
 

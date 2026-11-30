@@ -224,6 +224,7 @@ static int                     g_cur;            /* the slot the next submit use
 /* Descriptors, shaders, and pipelines */
 static VkSampler               g_sampler;
 static VkSampler               g_sampler_linear;
+static int                     g_hw_linear = 1;   /* EMOTIONALSENSE_VK_HW_LINEAR=0: manual bilinear at any scale */
 static VkDescriptorSetLayout   g_desc_layout;
 static VkDescriptorPool        g_desc_pool;
 static VkPipelineLayout        g_pipe_layout;
@@ -2258,6 +2259,8 @@ VkPhysicalDeviceProperties chosen_props;
      * active occlusion query is a known reason for the driver to render to system memory instead of
      * on-chip tiles; Android leaves it off. EMOTIONALSENSE_VK_PIXEL_QUERY=0|1 overrides. */
     {
+        const char *hl = getenv("EMOTIONALSENSE_VK_HW_LINEAR");
+        if (hl && hl[0]) g_hw_linear = hl[0] != '0';
         const char *pq = getenv("EMOTIONALSENSE_VK_PIXEL_QUERY");
 #ifdef __ANDROID__
         g_pixel_query = pq && *pq ? *pq != '0' : 0;
@@ -2426,6 +2429,8 @@ VkPhysicalDeviceProperties chosen_props;
     }
     sci.magFilter = VK_FILTER_LINEAR;
     sci.minFilter = VK_FILTER_LINEAR;
+    /* repeat: the shader clamps the coordinate itself when the GE asks for clamp */
+    sci.addressModeU = sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     if (vkCreateSampler(g_dev, &sci, NULL, &g_sampler_linear) != VK_SUCCESS) {
         g_vk_failed = 1;
         return -1;
@@ -3204,7 +3209,8 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
                      ((uint32_t)(st->atest_func & 7) << 10) |
                      ((uint32_t)(st->atest_ref & 0xFF) << 16) |
                      ((uint32_t)(st->atest_mask & 0xFF) << 24) |
-                     ((tex_bilinear(st) ? 8192u : 0u));   /* F_BILINEAR */
+                     ((tex_bilinear(st) ? 8192u : 0u)) |   /* F_BILINEAR */
+                     ((tex_bilinear(st) && g_scale > 1 && g_hw_linear) ? 16384u : 0u);  /* F_HWLINEAR */
 
     vk_push_constants pc = {
         .tex_w = (int32_t)(st->tex_w * (int)g_uv_scale),
@@ -3222,7 +3228,7 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
         if (prev->first_vert + prev->vert_count == first_vert &&
             prev->pipe_key == pipe_key &&
             prev->tex_slot == tex_slot &&
-            prev->tex_filter == st->tex_filter &&
+            prev->tex_filter == tex_bilinear(st) &&
             prev->sc_x == sc_x && prev->sc_y == sc_y &&
             prev->sc_w == sc_w && prev->sc_h == sc_h &&
             prev->count_pixels == count_pixels &&
@@ -3238,7 +3244,7 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     dc->vert_count = vert_count;
     dc->pipe_key = pipe_key;
     dc->tex_slot = tex_slot;
-    dc->tex_filter = st->tex_filter;
+    dc->tex_filter = tex_bilinear(st);
     dc->sc_x = sc_x;
     dc->sc_y = sc_y;
     dc->sc_w = sc_w;

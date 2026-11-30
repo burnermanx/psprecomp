@@ -53,26 +53,35 @@ int div255(int x) {
     return (x + 1 + ((x + 1) >> 8)) >> 8;
 }
 
-/* Same rounding as src/render.c lerp8. */
-int lerp8(int a, int b, float t) {
-    return int(float(a) + (float(b) - float(a)) * t + 0.5);
+/* Texel centres are at i+0.5, so the four taps around a sample point are the
+ * floor of (uv - 0.5) and its neighbours. Done on whole vec4s (the wrap once per
+ * axis, not per tap) with the same float operations as lerp8 per channel, so the
+ * result is unchanged; the per-channel integer form cost a mobile GPU (Adreno 5xx)
+ * about 5 ms per frame at 2x. */
+int wrap_x(int x) {
+    return (pc.flags & F_CLAMP_U) != 0u ? clamp(x, 0, pc.tex_w - 1) : (x & (pc.tex_w - 1));
 }
 
-/* Texel centres are at i+0.5, so the four taps around a sample point are the
- * floor of (uv - 0.5) and its neighbours. */
+int wrap_y(int y) {
+    return (pc.flags & F_CLAMP_V) != 0u ? clamp(y, 0, pc.tex_h - 1) : (y & (pc.tex_h - 1));
+}
+
+/* tap() as floats: whole numbers 0..255 */
+vec4 tapf(int x, int y) {
+    return floor(clamp(texelFetch(tex, ivec2(x, y), 0) * 255.0 + 0.5, 0.0, 255.0));
+}
+
 ivec4 sample_bilinear(vec2 uv) {
     vec2 p = uv - vec2(0.5);
     vec2 f0 = floor(p);
     vec2 f = p - f0;
     ivec2 i0 = ivec2(f0);
-    ivec4 c00 = tap(i0);
-    ivec4 c10 = tap(i0 + ivec2(1, 0));
-    ivec4 c01 = tap(i0 + ivec2(0, 1));
-    ivec4 c11 = tap(i0 + ivec2(1, 1));
-    return ivec4(lerp8(lerp8(c00.r, c10.r, f.x), lerp8(c01.r, c11.r, f.x), f.y),
-                 lerp8(lerp8(c00.g, c10.g, f.x), lerp8(c01.g, c11.g, f.x), f.y),
-                 lerp8(lerp8(c00.b, c10.b, f.x), lerp8(c01.b, c11.b, f.x), f.y),
-                 lerp8(lerp8(c00.a, c10.a, f.x), lerp8(c01.a, c11.a, f.x), f.y));
+    int x0 = wrap_x(i0.x), x1 = wrap_x(i0.x + 1);
+    int y0 = wrap_y(i0.y), y1 = wrap_y(i0.y + 1);
+    vec4 c00 = tapf(x0, y0), c10 = tapf(x1, y0), c01 = tapf(x0, y1), c11 = tapf(x1, y1);
+    vec4 top = floor(c00 + (c10 - c00) * f.x + 0.5);
+    vec4 bot = floor(c01 + (c11 - c01) * f.x + 0.5);
+    return ivec4(floor(top + (bot - top) * f.y + 0.5));
 }
 
 /* Texture function: combine the texel `t` with the fragment colour `c`.

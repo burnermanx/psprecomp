@@ -47,6 +47,12 @@ ivec4 tap(ivec2 p) {
     return ivec4(clamp(texelFetch(tex, wrap_tap(p), 0) * 255.0 + 0.5, 0.0, 255.0));
 }
 
+/* floor(x / 255) without an integer division (emulated, slow on mobile GPUs such as Adreno 5xx):
+ * exact for 0 <= x <= 65789; the largest value here is 255 * 255 + 127. */
+int div255(int x) {
+    return (x + 1 + ((x + 1) >> 8)) >> 8;
+}
+
 /* Same rounding as src/render.c lerp8. */
 int lerp8(int a, int b, float t) {
     return int(float(a) + (float(b) - float(a)) * t + 0.5);
@@ -77,15 +83,15 @@ ivec4 combine(ivec4 t, ivec4 c) {
     int r, g, b, a;
 
     if (fmt == 0u) {                      /* modulate */
-        r = (t.r * c.r + 127) / 255;
-        g = (t.g * c.g + 127) / 255;
-        b = (t.b * c.b + 127) / 255;
-        a = use_alpha ? (t.a * c.a + 127) / 255 : c.a;
+        r = div255(t.r * c.r + 127);
+        g = div255(t.g * c.g + 127);
+        b = div255(t.b * c.b + 127);
+        a = use_alpha ? div255(t.a * c.a + 127) : c.a;
     } else if (fmt == 1u) {               /* decal */
         if (use_alpha) {
-            r = (t.r * t.a + c.r * (255 - t.a) + 127) / 255;
-            g = (t.g * t.a + c.g * (255 - t.a) + 127) / 255;
-            b = (t.b * t.a + c.b * (255 - t.a) + 127) / 255;
+            r = div255(t.r * t.a + c.r * (255 - t.a) + 127);
+            g = div255(t.g * t.a + c.g * (255 - t.a) + 127);
+            b = div255(t.b * t.a + c.b * (255 - t.a) + 127);
         } else {
             r = t.r; g = t.g; b = t.b;
         }
@@ -94,16 +100,16 @@ ivec4 combine(ivec4 t, ivec4 c) {
         int er = int(pc.tex_env & 255u);
         int eg = int((pc.tex_env >> 8) & 255u);
         int eb = int((pc.tex_env >> 16) & 255u);
-        r = (c.r * (255 - t.r) + er * t.r + 127) / 255;
-        g = (c.g * (255 - t.g) + eg * t.g + 127) / 255;
-        b = (c.b * (255 - t.b) + eb * t.b + 127) / 255;
-        a = use_alpha ? (t.a * c.a + 127) / 255 : c.a;
+        r = div255(c.r * (255 - t.r) + er * t.r + 127);
+        g = div255(c.g * (255 - t.g) + eg * t.g + 127);
+        b = div255(c.b * (255 - t.b) + eb * t.b + 127);
+        a = use_alpha ? div255(t.a * c.a + 127) : c.a;
     } else if (fmt == 3u) {               /* replace */
         r = t.r; g = t.g; b = t.b;
         a = use_alpha ? t.a : c.a;
     } else {                              /* add */
         r = t.r + c.r; g = t.g + c.g; b = t.b + c.b;
-        a = use_alpha ? (t.a * c.a + 127) / 255 : c.a;
+        a = use_alpha ? div255(t.a * c.a + 127) : c.a;
     }
 
     if ((pc.flags & F_DOUBLE) != 0u) { r *= 2; g *= 2; b *= 2; }

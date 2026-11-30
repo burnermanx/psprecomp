@@ -45,8 +45,13 @@ enum {
     PSP_PERF_PRESENT_WAIT_US, /* ... of which waiting: fences, acquire, the present call */
     PSP_PERF_OVERLAY_RB,    /* frames read back from the GPU for an overlay that patches the frame */
     PSP_PERF_VK_WAIT_US,    /* time vk_flush spent waiting for the GPU (fence + query), guest thread blocked */
+    PSP_PERF_PUB_WAIT_US,   /* time the guest thread waited for the previous publish copy (the GPU finishing the frame before) */
     PSP_PERF_N
 };
+/* GPU time per stage (Vulkan timestamp queries, read once the fence has signalled): `ns` is one
+ * measurement. The report shows the average per guest frame and the largest single one. */
+enum { PSP_GPU_UPLOAD, PSP_GPU_BATCH, PSP_GPU_PUBLISH, PSP_GPU_BLIT, PSP_GPU_OVERLAY, PSP_GPU_N };
+void psp_perf_gpu(int stage, uint64_t ns);
 void psp_perf_frame(void);              /* once per guest vblank */
 void psp_perf_audio_cb(uint64_t gap_us);
 

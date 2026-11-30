@@ -258,6 +258,8 @@ void psp_window_set_touch_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint32
 }
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }
+void psp_window_set_overlay_rects(psp_overlay_rects_fn fn) { (void)fn; }
+int psp_window_overlay_rects(int (*r)[4], int max) { (void)r; (void)max; return 0; }
 int psp_window_vk_flagged(void) { return 0; }
 int psp_window_vk_extensions(const char **names, unsigned *n) { (void)names; (void)n; return -1; }
 const char *psp_window_vk_error(void) { return "this window is not an SDL window"; }
@@ -434,6 +436,7 @@ static atomic_int g_touch_lx = 128;
 static atomic_int g_touch_ly = 128;
 static psp_overlay_fn g_overlay;
 static psp_overlay_needs_fn g_overlay_needs;
+static psp_overlay_rects_fn g_overlay_rects;
 static uint32_t *g_px_ov;           /* scratch copy the overlay draws on */
 static int g_vk_window;             /* created as a Vulkan window (direct present asked for) */
 static atomic_int g_direct_state;   /* what the renderer said: 0 not yet, 1 swapchain attached, -1 not available */
@@ -997,6 +1000,8 @@ void psp_window_set_overlay(psp_overlay_fn fn) { g_overlay = fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { return g_overlay ? g_overlay(px, w, h) : 0; }
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { g_overlay_needs = fn; }
 int psp_window_overlay_needs_frame(void) { return g_overlay_needs ? g_overlay_needs() : 0; }
+void psp_window_set_overlay_rects(psp_overlay_rects_fn fn) { g_overlay_rects = fn; }
+int psp_window_overlay_rects(int (*r)[4], int max) { return g_overlay_rects ? g_overlay_rects(r, max) : 0; }
 
 int psp_window_vk_flagged(void) { return g_vk_window; }
 const char *psp_window_vk_error(void) { return g_vk_err[0] ? g_vk_err : "no error"; }
@@ -1064,6 +1069,8 @@ int psp_window_height(void) { return 0; }
 int psp_window_pad_kind(void) { return 0; }
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }
+void psp_window_set_overlay_rects(psp_overlay_rects_fn fn) { (void)fn; }
+int psp_window_overlay_rects(int (*r)[4], int max) { (void)r; (void)max; return 0; }
 int psp_window_vk_flagged(void) { return 0; }
 int psp_window_vk_extensions(const char **names, unsigned *n) { (void)names; (void)n; return -1; }
 const char *psp_window_vk_error(void) { return "this window is not an SDL window"; }

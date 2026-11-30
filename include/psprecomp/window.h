@@ -76,6 +76,17 @@ typedef int (*psp_overlay_needs_fn)(void);
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn);
 int psp_window_overlay_needs_frame(void);
 
+/* An overlay that reads the frame usually reads a few small places. It can say where: `fn` fills `r`
+ * (up to `max` rectangles of x0, y0, x1, y1, exclusive ends, in 480x272 frame units) and returns how
+ * many, or 0 for "anywhere" (the whole frame is read, as without this). The direct present then reads
+ * only those rectangles from the GPU and shows the overlay's result only inside them (the layer is
+ * transparent elsewhere); the overlay must neither read nor write outside them, and sees zero pixels
+ * there. Called on the present thread, once per presented frame, only while the function above says
+ * nonzero. */
+typedef int (*psp_overlay_rects_fn)(int (*r)[4], int max);
+void psp_window_set_overlay_rects(psp_overlay_rects_fn fn);
+int psp_window_overlay_rects(int (*r)[4], int max);
+
 /* Drawable height in pixels, or 0 when there is no window. */
 int psp_window_height(void);
 

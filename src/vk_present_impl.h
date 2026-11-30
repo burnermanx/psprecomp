@@ -20,8 +20,11 @@
  * The overlay (exit dialog, speed label) is drawn by the host into a CPU buffer, as before. Done
  * twice, over black and over white, the two results give its premultiplied colour and alpha, which
  * go to the GPU as a texture only when they changed. The one overlay that reads the frame itself
- * (the speed list's sprite patches) says so (psp_window_overlay_needs_frame): that frame is read
- * back from the front image, patched, and drawn opaque, for as long as that screen is up. */
+ * (the speed list's sprite patches) says so (psp_window_overlay_needs_frame): the frame is read
+ * back from the front image, patched, and drawn opaque, for as long as that screen is up. It also
+ * says where (psp_window_overlay_rects, round 38f): only those rectangles are read from the GPU
+ * (a buffer in the layout of the whole image, filled where asked), patched, and uploaded; the layer
+ * is transparent outside them. Without rectangles the whole frame is read, as before. */
 
 #include "vk_wsi.h"
 #include "vk_present_shaders.h"
@@ -52,6 +55,13 @@ static VkDeviceMemory   g_ov_bmem;
 static uint32_t        *g_ov_bptr;
 static uint32_t        *g_ov_blk, *g_ov_wht, *g_ov_prev;    /* CPU: over black, over white, last uploaded */
 static int              g_ov_prev_on;
+static int              g_ov_prev_rect;       /* what g_ov_prev holds is a rectangle layer ... */
+static int              g_ov_prev_rn;         /* ... of these rectangles (pixels) */
+static int              g_ov_prev_r[8][4];
+static int              g_ov_zero_ok;         /* g_ov_wht is zero outside g_ov_wr: kept between rectangle frames */
+static int              g_ov_wrn;
+static int              g_ov_wr[8][4];
+static int              g_ov_upl_n;           /* this frame's upload: 0 the whole layer, else these rectangles of g_ov_wr */
 static uint32_t        *g_ov_out;                        /* what dp_overlay decided to show */
 
 static VkBuffer         g_rb_buf;             /* the presenter's read-back of the front image */
@@ -64,6 +74,8 @@ static VkCommandPool    g_dp_pool, g_pub_pool;
 static VkCommandBuffer  g_dp_cmd[DP_FRAMES], g_rbk_cmd, g_pub_cmd;
 static VkFence          g_dp_fence[DP_FRAMES], g_rbk_fence, g_pub_fence;
 static VkSemaphore      g_dp_acq[DP_FRAMES];
+static VkQueryPool      g_pub_ts, g_dp_ts[DP_FRAMES];   /* GPU timestamps (perf log): publish 2 stamps, presenter 3 */
+static int              g_pub_ts_used, g_dp_ts_used[DP_FRAMES];
 
 static VkSampler        g_dp_samp;
 static VkDescriptorSetLayout g_dp_dsl;
@@ -172,6 +184,8 @@ static int dp_init_resources(void) {
     for (int i = 0; i < DP_FRAMES; i++)
         if (dp_make_fence(&g_dp_fence[i], 1)) return -1;
     if (dp_make_fence(&g_rbk_fence, 1) || dp_make_fence(&g_pub_fence, 1)) return -1;
+    g_pub_ts = ts_pool(2);
+    for (int i = 0; i < DP_FRAMES; i++) g_dp_ts[i] = ts_pool(3);
 
     VkSamplerCreateInfo smp = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -424,12 +438,27 @@ static int dp_swapchain(void) {
 
 /* A GPU copy of the colour target into the front image, queued behind everything already drawn. */
 static void dp_publish_front(void) {
+    /* The previous copy is queued behind every batch of the frame before: this wait is the GPU finishing that
+     * frame. It is not in gpu_wait_ms/s (that is the submit slots), hence its own counter. */
+    uint64_t w0 = psp_perf_on ? dp_us() : 0;
     vkWaitForFences(g_dev, 1, &g_pub_fence, VK_TRUE, UINT64_MAX);
+    if (psp_perf_on) psp_perf_add(PSP_PERF_PUB_WAIT_US, dp_us() - w0);
+    if (g_pub_ts && g_pub_ts_used) {
+        uint64_t t[2];
+        if (vkGetQueryPoolResults(g_dev, g_pub_ts, 0, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            psp_perf_gpu(PSP_GPU_PUBLISH, ts_ns(t[0], t[1]));
+        g_pub_ts_used = 0;
+    }
     vkResetFences(g_dev, 1, &g_pub_fence);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkResetCommandBuffer(g_pub_cmd, 0);
     vkBeginCommandBuffer(g_pub_cmd, &bi);
+    const int pts = g_pub_ts && ts_on();
+    if (pts) {
+        vkCmdResetQueryPool(g_pub_cmd, g_pub_ts, 0, 2);
+        ts_write(g_pub_cmd, g_pub_ts, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
     dp_barrier(g_pub_cmd, g_color_img, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -448,6 +477,7 @@ static void dp_publish_front(void) {
     dp_barrier(g_pub_cmd, g_color_img, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (pts) { ts_write(g_pub_cmd, g_pub_ts, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); g_pub_ts_used = 1; }
     vkEndCommandBuffer(g_pub_cmd);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_pub_cmd };
     qsubmit(&si, g_pub_fence);
@@ -457,8 +487,10 @@ static void dp_publish_front(void) {
 
 /* ---- the presenter -------------------------------------------------------- */
 
-/* Read the front image into g_rb_ptr (the presenter's own buffer and fence). */
-static int dp_read_front(void) {
+/* Read the front image into g_rb_ptr (the presenter's own buffer and fence): the whole frame, or, with
+ * `rn` > 0, only those rectangles (pixels, exclusive ends) at their places in a buffer laid out like the
+ * whole image; the rest of the buffer is not touched. */
+static int dp_read_rects(const int (*r)[4], int rn) {
     if (!g_front_valid) return -1;
     vkWaitForFences(g_dev, 1, &g_rbk_fence, VK_TRUE, UINT64_MAX);
     vkResetFences(g_dev, 1, &g_rbk_fence);
@@ -466,9 +498,20 @@ static int dp_read_front(void) {
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkResetCommandBuffer(g_rbk_cmd, 0);
     vkBeginCommandBuffer(g_rbk_cmd, &bi);
-    VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                            .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 } };
-    vkCmdCopyImageToBuffer(g_rbk_cmd, g_front_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rb_buf, 1, &c);
+    VkBufferImageCopy c[8];
+    int nc = 1;
+    c[0] = (VkBufferImageCopy){ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 } };
+    if (rn > 0) {
+        nc = rn > 8 ? 8 : rn;
+        for (int i = 0; i < nc; i++)
+            c[i] = (VkBufferImageCopy){ .bufferOffset = ((VkDeviceSize)r[i][1] * (VkDeviceSize)VW + (VkDeviceSize)r[i][0]) * 4u,
+                                        .bufferRowLength = (uint32_t)VW, .bufferImageHeight = (uint32_t)VH,
+                                        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                        .imageOffset = { r[i][0], r[i][1], 0 },
+                                        .imageExtent = { (uint32_t)(r[i][2] - r[i][0]), (uint32_t)(r[i][3] - r[i][1]), 1 } };
+    }
+    vkCmdCopyImageToBuffer(g_rbk_cmd, g_front_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rb_buf, (uint32_t)nc, c);
     VkMemoryBarrier hb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                            .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
     vkCmdPipelineBarrier(g_rbk_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
@@ -476,8 +519,36 @@ static int dp_read_front(void) {
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_rbk_cmd };
     qsubmit(&si, g_rbk_fence);
     vkWaitForFences(g_dev, 1, &g_rbk_fence, VK_TRUE, UINT64_MAX);
-    sync_range(g_rb_mem, g_rb_alloc, g_rb_coh, 1, 0, (VkDeviceSize)VW * VH * 4u);
+    if (rn > 0) {
+        for (int i = 0; i < nc; i++) {
+            const VkDeviceSize a = c[i].bufferOffset, e = ((VkDeviceSize)(r[i][3] - 1) * (VkDeviceSize)VW + (VkDeviceSize)r[i][2]) * 4u;
+            sync_range(g_rb_mem, g_rb_alloc, g_rb_coh, 1, a, e - a);
+        }
+    } else {
+        sync_range(g_rb_mem, g_rb_alloc, g_rb_coh, 1, 0, (VkDeviceSize)VW * VH * 4u);
+    }
     return 0;
+}
+
+static int dp_read_front(void) { return dp_read_rects(NULL, 0); }
+
+/* The rectangles the overlay asked for, in pixels of the frame at this scale (clipped, empty ones dropped).
+ * 0: none asked, the whole frame. */
+static int dp_overlay_rects(int (*out)[4]) {
+    int r[8][4];
+    int n = psp_window_overlay_rects(r, 8), m = 0;
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++) {
+        int x0 = r[i][0] * g_scale, y0 = r[i][1] * g_scale, x1 = r[i][2] * g_scale, y1 = r[i][3] * g_scale;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > VW) x1 = VW;
+        if (y1 > VH) y1 = VH;
+        if (x0 >= x1 || y0 >= y1) continue;
+        out[m][0] = x0; out[m][1] = y0; out[m][2] = x1; out[m][3] = y1;
+        m++;
+    }
+    return m;
 }
 
 /* Decide the overlay layer for this presentation. Returns 1 when there is one; *fresh is set when
@@ -492,6 +563,40 @@ static int dp_overlay(int *fresh) {
         if (!g_ov_blk || !g_ov_wht || !g_ov_prev) return 0;
     }
     uint32_t *out;
+    int rr[8][4], rn = 0;
+    g_ov_upl_n = 0;
+    if (psp_window_overlay_needs_frame() && (rn = dp_overlay_rects(rr)) > 0) {
+        /* The overlay reads the frame in a few places: read only those, give them to it in a layer that is
+         * zero elsewhere, and keep what it makes inside them (opaque). */
+        if (!g_ov_zero_ok || g_ov_wrn != rn || memcmp(g_ov_wr, rr, sizeof(int) * 4u * (size_t)rn) != 0) {
+            memset(g_ov_wht, 0, n * 4);
+            g_ov_wrn = rn;
+            memcpy(g_ov_wr, rr, sizeof(int) * 4u * (size_t)rn);
+            g_ov_zero_ok = 1;
+        }
+        if (dp_read_rects(rr, rn) != 0) return 0;
+        for (int i = 0; i < rn; i++)
+            for (int y = rr[i][1]; y < rr[i][3]; y++)
+                memcpy(g_ov_wht + (size_t)y * VW + rr[i][0], g_rb_ptr + (size_t)y * VW + rr[i][0], (size_t)(rr[i][2] - rr[i][0]) * 4u);
+        if (!psp_window_overlay_apply(g_ov_wht, VW, VH)) return 0;
+        for (int i = 0; i < rn; i++)
+            for (int y = rr[i][1]; y < rr[i][3]; y++)
+                for (int x = rr[i][0]; x < rr[i][2]; x++) g_ov_wht[(size_t)y * VW + x] |= 0xFF000000u;
+        g_ov_out = g_ov_wht;
+        psp_perf_count(PSP_PERF_OVERLAY_RB);
+        /* What changed, and so what goes up: the same rectangles as the layer last uploaded, and only
+         * where a row differs; any other case replaces the whole layer (zero outside the rectangles). */
+        const int same = g_ov_prev_on && g_ov_prev_rect && g_ov_prev_rn == rn &&
+                         memcmp(g_ov_prev_r, rr, sizeof(int) * 4u * (size_t)rn) == 0;
+        if (!same) { *fresh = 1; return 1; }
+        for (int i = 0; i < rn && !*fresh; i++)
+            for (int y = rr[i][1]; y < rr[i][3]; y++)
+                if (memcmp(g_ov_prev + (size_t)y * VW + rr[i][0], g_ov_wht + (size_t)y * VW + rr[i][0],
+                           (size_t)(rr[i][2] - rr[i][0]) * 4u) != 0) { *fresh = 1; break; }
+        g_ov_upl_n = rn;
+        return 1;
+    }
+    g_ov_zero_ok = 0;
     if (psp_window_overlay_needs_frame()) {
         /* The overlay reads the frame (sprite patches): give it the frame, keep what it makes whole. */
         if (dp_read_front() != 0) return 0;
@@ -568,6 +673,14 @@ static int dp_present_locked(int refit) {
     uint64_t w0 = dp_us();
     vkWaitForFences(g_dev, 1, &g_dp_fence[f], VK_TRUE, UINT64_MAX);
     waited += dp_us() - w0;
+    if (g_dp_ts[f] && g_dp_ts_used[f]) {
+        uint64_t t[3];
+        if (vkGetQueryPoolResults(g_dev, g_dp_ts[f], 0, 3, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            psp_perf_gpu(PSP_GPU_BLIT, ts_ns(t[0], t[1]));
+            psp_perf_gpu(PSP_GPU_OVERLAY, ts_ns(t[1], t[2]));
+        }
+        g_dp_ts_used[f] = 0;
+    }
 
     int ov_fresh = 0;
     const int ov_on = dp_overlay(&ov_fresh);
@@ -576,7 +689,14 @@ static int dp_present_locked(int refit) {
         w0 = dp_us();
         vkWaitForFences(g_dev, DP_FRAMES, g_dp_fence, VK_TRUE, UINT64_MAX);
         waited += dp_us() - w0;
-        memcpy(g_ov_bptr, g_ov_out, (size_t)VW * VH * 4u);
+        if (g_ov_upl_n > 0) {
+            for (int i = 0; i < g_ov_upl_n; i++)
+                for (int y = g_ov_wr[i][1]; y < g_ov_wr[i][3]; y++)
+                    memcpy(g_ov_bptr + (size_t)y * VW + g_ov_wr[i][0], g_ov_out + (size_t)y * VW + g_ov_wr[i][0],
+                           (size_t)(g_ov_wr[i][2] - g_ov_wr[i][0]) * 4u);
+        } else {
+            memcpy(g_ov_bptr, g_ov_out, (size_t)VW * VH * 4u);
+        }
     }
 
     uint32_t idx = 0;
@@ -614,13 +734,32 @@ static int dp_present_locked(int refit) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkBeginCommandBuffer(cb, &bi);
+    const int pts = g_dp_ts[f] && ts_on();
+    if (pts) {
+        vkCmdResetQueryPool(cb, g_dp_ts[f], 0, 3);
+        ts_write(cb, g_dp_ts[f], 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
     if (ov_on && ov_fresh) {
+        /* A whole new layer replaces the old one (contents not needed); a partial one is written over it. */
         dp_barrier(cb, g_ov_img, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                    g_ov_ready ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                                .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 } };
-        vkCmdCopyBufferToImage(cb, g_ov_buf, g_ov_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+                   g_ov_upl_n > 0 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy c[8];
+        uint32_t nc = 1;
+        c[0] = (VkBufferImageCopy){ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                    .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 } };
+        if (g_ov_upl_n > 0) {
+            nc = (uint32_t)g_ov_upl_n;
+            for (uint32_t i = 0; i < nc; i++)
+                c[i] = (VkBufferImageCopy){
+                    .bufferOffset = ((VkDeviceSize)g_ov_wr[i][1] * (VkDeviceSize)VW + (VkDeviceSize)g_ov_wr[i][0]) * 4u,
+                    .bufferRowLength = (uint32_t)VW, .bufferImageHeight = (uint32_t)VH,
+                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                    .imageOffset = { g_ov_wr[i][0], g_ov_wr[i][1], 0 },
+                    .imageExtent = { (uint32_t)(g_ov_wr[i][2] - g_ov_wr[i][0]), (uint32_t)(g_ov_wr[i][3] - g_ov_wr[i][1]), 1 } };
+        }
+        vkCmdCopyBufferToImage(cb, g_ov_buf, g_ov_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nc, c);
         dp_barrier(cb, g_ov_img, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -645,6 +784,7 @@ static int dp_present_locked(int refit) {
     };
     vkCmdBlitImage(cb, g_front_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &blit, VK_FILTER_NEAREST);
+    if (pts) ts_write(cb, g_dp_ts[f], 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     if (ov_on) {
         dp_barrier(cb, si, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -668,6 +808,7 @@ static int dp_present_locked(int refit) {
                    VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    (VkImageLayout)VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
+    if (pts) { ts_write(cb, g_dp_ts[f], 2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); g_dp_ts_used[f] = 1; }
     VkBuffer shot_buf = NULL;
     VkDeviceMemory shot_mem = NULL;
     uint8_t *shot_ptr = NULL;
@@ -707,8 +848,18 @@ static int dp_present_locked(int refit) {
     g_dp_frame++;
     g_presented_vb = g_front_vb;
     if (ov_on && ov_fresh) {
-        memcpy(g_ov_prev, g_ov_out, (size_t)VW * VH * 4u);
+        if (g_ov_upl_n > 0) {
+            for (int i = 0; i < g_ov_upl_n; i++)
+                for (int y = g_ov_wr[i][1]; y < g_ov_wr[i][3]; y++)
+                    memcpy(g_ov_prev + (size_t)y * VW + g_ov_wr[i][0], g_ov_out + (size_t)y * VW + g_ov_wr[i][0],
+                           (size_t)(g_ov_wr[i][2] - g_ov_wr[i][0]) * 4u);
+        } else {
+            memcpy(g_ov_prev, g_ov_out, (size_t)VW * VH * 4u);
+        }
         g_ov_prev_on = 1;
+        g_ov_prev_rect = g_ov_zero_ok;
+        g_ov_prev_rn = g_ov_zero_ok ? g_ov_wrn : 0;
+        if (g_ov_zero_ok) memcpy(g_ov_prev_r, g_ov_wr, sizeof(int) * 4u * (size_t)g_ov_wrn);
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) g_dp_need_new = 1;
     else if (r == VK_ERROR_SURFACE_LOST_KHR) dp_free_swapchain(1);

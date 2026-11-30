@@ -75,6 +75,14 @@ void psp_perf_note(const char *fmt, ...) {
     if (psp_perf_on) emit_line(line); else psp_log("%s", line);
 }
 
+static uint64_t g_gpu_sum[PSP_GPU_N], g_gpu_max[PSP_GPU_N];
+void psp_perf_gpu(int stage, uint64_t ns) {
+    if (stage < 0 || stage >= PSP_GPU_N) return;
+    __atomic_fetch_add(&g_gpu_sum[stage], ns, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&g_gpu_max[stage], __ATOMIC_RELAXED);
+    while (ns > m && !__atomic_compare_exchange_n(&g_gpu_max[stage], &m, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
 static uint64_t snap[PSP_PERF_N];
 
 static void report(int n, uint64_t dt_us) {
@@ -92,12 +100,20 @@ static void report(int n, uint64_t dt_us) {
     uint64_t ab = 0, au = 0; uint32_t lmin = 0, lmax = 0;
     psp_audio_perf(&ab, &au, &lmin, &lmax);
     static uint64_t ab_snap, au_snap;
-    char line[1024];
+    uint64_t gs[PSP_GPU_N], gm[PSP_GPU_N];
+    for (int i = 0; i < PSP_GPU_N; i++) {
+        gs[i] = __atomic_exchange_n(&g_gpu_sum[i], 0, __ATOMIC_RELAXED);
+        gm[i] = __atomic_exchange_n(&g_gpu_max[i], 0, __ATOMIC_RELAXED);
+    }
+    #define GA(i) (nfr ? gs[i] / 1e6 / (double)nfr : 0.0)
+    #define GM(i) (gm[i] / 1e6)
+    char line[1536];
     snprintf(line, sizeof line,
              "perf[%d]: vblank/s=%.1f switches/s=%.0f parks/s=%.0f park_to/s=%.0f baton_wake/s=%.0f "
              "baton_useless/s=%.0f handover_wait/s=%.0f frame_ms avg=%.2f max=%.2f | "
              "vk flush/s=%.0f full/s=%.0f gpu_wait_ms/s=%.1f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
-             "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f | "
+             "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f pub_wait_ms/s=%.1f | "
+             "gpu_ms/frame upload=%.2f/%.2f batch=%.2f/%.2f publish=%.2f/%.2f blit=%.2f/%.2f overlay=%.2f/%.2f (avg/max) | "
              "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
              n, (double)nfr / sec, (double)(sw - sw_snap) / sec, D(PSP_PERF_PARK), D(PSP_PERF_PARK_TIMEOUT),
              D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT),
@@ -107,10 +123,14 @@ static void report(int n, uint64_t dt_us) {
              psp_render_present_name(), D(PSP_PERF_PRESENTS),
              D(PSP_PERF_PRESENTS) > 0 ? D(PSP_PERF_PRESENT_US) / D(PSP_PERF_PRESENTS) / 1000.0 : 0.0,
              D(PSP_PERF_PRESENTS) > 0 ? D(PSP_PERF_PRESENT_WAIT_US) / D(PSP_PERF_PRESENTS) / 1000.0 : 0.0,
-             D(PSP_PERF_OVERLAY_RB),
+             D(PSP_PERF_OVERLAY_RB), D(PSP_PERF_PUB_WAIT_US) / 1000.0,
+             GA(PSP_GPU_UPLOAD), GM(PSP_GPU_UPLOAD), GA(PSP_GPU_BATCH), GM(PSP_GPU_BATCH), GA(PSP_GPU_PUBLISH), GM(PSP_GPU_PUBLISH),
+             GA(PSP_GPU_BLIT), GM(PSP_GPU_BLIT), GA(PSP_GPU_OVERLAY), GM(PSP_GPU_OVERLAY),
              (double)(ab - ab_snap) / sec, (unsigned long long)au, (unsigned long long)(au - au_snap),
              D(PSP_PERF_CB), gap / 1000.0, lmin * 1000.0 / 44100.0, lmax * 1000.0 / 44100.0);
     #undef D
+    #undef GA
+    #undef GM
     emit_line(line);
     memcpy(snap, cur, sizeof snap);
     fr_snap = fr; sw_snap = sw; ab_snap = ab; au_snap = au;

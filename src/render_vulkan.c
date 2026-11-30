@@ -140,6 +140,14 @@ static int                     g_fl_qused[MAX_FL];
 static uint32_t                g_tex_cap = 32u * 1024u * 1024u;   /* staging bytes per slot */
 static int                     g_precise_query;
 
+/* GPU timestamps (EMOTIONALSENSE_PERF=1 only records them): where the GPU time of a frame goes. A pool per
+ * submit slot (3 stamps: start, end of the texture uploads, end of the render pass), one for the publish
+ * copy and one per presenter slot (vk_present_impl.h). Read with the fence already signalled, no wait bit. */
+static uint32_t                g_ts_bits;        /* timestampValidBits of the queue family (0: none) */
+static double                  g_ts_period;      /* nanoseconds per tick */
+static VkQueryPool             g_fl_ts[MAX_FL];
+static int                     g_fl_ts_used[MAX_FL];
+
 static VkPhysicalDeviceMemoryProperties g_mem_props;
 
 /* Render target attachments (480x272 RGBA8 color + D16_UNORM depth) */
@@ -260,6 +268,22 @@ static void vk_flush(void);
  * presenter's whole frame apart from a shutdown or a suspend. */
 static pthread_mutex_t g_q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_dp_lock = PTHREAD_MUTEX_INITIALIZER;
+static int ts_on(void) { return psp_perf_on && g_ts_bits; }
+static VkQueryPool ts_pool(uint32_t n) {
+    VkQueryPool q = NULL;
+    VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                 .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = n };
+    if (!g_ts_bits || vkCreateQueryPool(g_dev, &qi, NULL, &q) != VK_SUCCESS) return NULL;
+    return q;
+}
+static void ts_write(VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkPipelineStageFlags stage) {
+    vkCmdWriteTimestamp(cb, stage, q, i);
+}
+/* ticks between two stamps in nanoseconds (the counter wraps at timestampValidBits) */
+static uint64_t ts_ns(uint64_t a, uint64_t b) {
+    const uint64_t mask = g_ts_bits >= 64 ? ~0ull : ((1ull << g_ts_bits) - 1u);
+    return (uint64_t)((double)((b - a) & mask) * g_ts_period);
+}
 static VkResult qsubmit(const VkSubmitInfo *si, VkFence f) {
     pthread_mutex_lock(&g_q_lock);
     VkResult r = vkQueueSubmit(g_queue, 1, si, f);
@@ -286,6 +310,14 @@ static void fl_retire(uint64_t upto) {
                                       sizeof(samples), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
                 psp_render_add_pixels(samples);
             g_fl_qused[k] = 0;
+        }
+        if (g_fl_ts[k] && g_fl_ts_used[k]) {
+            uint64_t t[3];
+            if (vkGetQueryPoolResults(g_dev, g_fl_ts[k], 0, 3, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                psp_perf_gpu(PSP_GPU_UPLOAD, ts_ns(t[0], t[1]));
+                psp_perf_gpu(PSP_GPU_BATCH, ts_ns(t[1], t[2]));
+            }
+            g_fl_ts_used[k] = 0;
         }
         g_done_seq = s;
     }
@@ -2105,6 +2137,11 @@ VkPhysicalDeviceProperties chosen_props;
     if (qcount > 32) qcount = 32;
     vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &qcount, qprops);
     g_qfam = 0;
+    {   /* timestamp period (VkPhysicalDeviceLimits::timestampPeriod, byte 424 of the limits) */
+        float per = 0.f;
+        memcpy(&per, (const char *)chosen_props._limits_and_sparse + 424, sizeof per);
+        g_ts_period = per;
+    }
     /* The direct present wants a graphics family that can present to the window's surface (a
      * throw-away surface answers that); and the device must have VK_KHR_swapchain. */
     const char *dev_exts[1] = { "VK_KHR_swapchain" };
@@ -2152,6 +2189,7 @@ VkPhysicalDeviceProperties chosen_props;
         }
     }
 
+    g_ts_bits = (g_ts_period > 0.0 && g_qfam < qcount) ? qprops[g_qfam].timestampValidBits : 0;
     float qprio = 1.0f;
     VkDeviceQueueCreateInfo dqci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -2327,6 +2365,8 @@ VkPhysicalDeviceProperties chosen_props;
     }
     g_seq = g_done_seq = 0;
     g_cur = 1 % g_nfl;
+    for (int k = 0; k < g_nfl; k++) g_fl_ts[k] = ts_pool(3);
+    psp_report("vulkan: timestamps: %u valid bits, %.2f ns per tick%s\n", g_ts_bits, g_ts_period, g_ts_bits ? "" : " (unusable)");
     if (create_buffer("fb", (uint32_t)(VW * VH) * 4u,
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       host_props, 1, &g_fb_staging_buf, &g_fb_staging_mem, (void **)&g_fb_staging_ptr,
@@ -2627,6 +2667,11 @@ static void vk_flush(void) {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
     vkBeginCommandBuffer(cmd, &cbbi);
+    VkQueryPool tsp = ts_on() ? g_fl_ts[g_cur] : NULL;
+    if (tsp) {
+        vkCmdResetQueryPool(cmd, tsp, 0, 3);
+        ts_write(cmd, tsp, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
 
     /* 3a. Upload any queued textures */
     if (g_num_tex_uploads > 0) {
@@ -2765,6 +2810,7 @@ static void vk_flush(void) {
     }
 
     /* 3c. RenderPass */
+    if (tsp) ts_write(cmd, tsp, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     VkRenderPassBeginInfo rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = g_render_pass,
@@ -2829,6 +2875,7 @@ static void vk_flush(void) {
         vkCmdEndQuery(cmd, qpool, 0);
     }
     vkCmdEndRenderPass(cmd);
+    if (tsp) ts_write(cmd, tsp, 2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     /* 3d. Copy attachments back to staging. Only at 1x: at N > 1 the frame
      * reaches the window through vk_copy_frame() at present time. */
@@ -2895,6 +2942,7 @@ static void vk_flush(void) {
     };
     qsubmit(&si, g_fl_fence[g_cur]);
     g_fl_qused[g_cur] = query_used;
+    g_fl_ts_used[g_cur] = tsp != NULL;
     for (int i = 0; i < MAX_TEX_CACHE; i++)
         if (g_tex_cache[i].used && g_tex_cache[i].batch_used == g_batch_id) g_tex_cache[i].gpu_seq = seq;
     if (!g_inflight) fl_retire(seq);

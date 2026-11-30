@@ -2796,6 +2796,8 @@ static void vk_flush(void) {
         .pCommandBuffers = &g_cmd
     };
     qsubmit(&si, g_fence);
+    struct timespec w0, w1;
+    if (psp_perf_on) clock_gettime(CLOCK_MONOTONIC, &w0);
     vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
 
     if (g_query_pool && query_used) {
@@ -2804,6 +2806,10 @@ static void vk_flush(void) {
                                   sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             psp_render_add_pixels(samples);
         }
+    }
+    if (psp_perf_on) {
+        clock_gettime(CLOCK_MONOTONIC, &w1);
+        psp_perf_add(PSP_PERF_VK_WAIT_US, (uint64_t)((w1.tv_sec - w0.tv_sec) * 1000000LL + (w1.tv_nsec - w0.tv_nsec) / 1000));
     }
 
     if (have_rect && !RESIDENT) {

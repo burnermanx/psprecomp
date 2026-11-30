@@ -44,6 +44,7 @@ enum {
     PSP_PERF_PRESENT_US,    /* ... time the presenter spent on them (acquire, vsync wait, submit) */
     PSP_PERF_PRESENT_WAIT_US, /* ... of which waiting: fences, acquire, the present call */
     PSP_PERF_OVERLAY_RB,    /* frames read back from the GPU for an overlay that patches the frame */
+    PSP_PERF_VK_WAIT_US,    /* time vk_flush spent waiting for the GPU (fence + query), guest thread blocked */
     PSP_PERF_N
 };
 void psp_perf_frame(void);              /* once per guest vblank */

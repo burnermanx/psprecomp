@@ -96,13 +96,13 @@ static void report(int n, uint64_t dt_us) {
     snprintf(line, sizeof line,
              "perf[%d]: vblank/s=%.1f switches/s=%.0f parks/s=%.0f park_to/s=%.0f baton_wake/s=%.0f "
              "baton_useless/s=%.0f handover_wait/s=%.0f frame_ms avg=%.2f max=%.2f | "
-             "vk flush/s=%.0f full/s=%.0f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
+             "vk flush/s=%.0f full/s=%.0f gpu_wait_ms/s=%.1f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
              "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f | "
              "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
              n, (double)nfr / sec, (double)(sw - sw_snap) / sec, D(PSP_PERF_PARK), D(PSP_PERF_PARK_TIMEOUT),
              D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT),
              nfr ? sum / 1000.0 / (double)nfr : 0.0, mx / 1000.0,
-             D(PSP_PERF_VK_FLUSH), D(PSP_PERF_VK_FULL), D(PSP_PERF_VK_UP_BYTES) / 1048576.0, D(PSP_PERF_VK_UP_SKIP),
+             D(PSP_PERF_VK_FLUSH), D(PSP_PERF_VK_FULL), D(PSP_PERF_VK_WAIT_US) / 1000.0, D(PSP_PERF_VK_UP_BYTES) / 1048576.0, D(PSP_PERF_VK_UP_SKIP),
              D(PSP_PERF_VK_RB_BYTES) / 1048576.0, D(PSP_PERF_VK_RB_SKIP), D(PSP_PERF_PRESENT_BYTES) / 1048576.0,
              psp_render_present_name(), D(PSP_PERF_PRESENTS),
              D(PSP_PERF_PRESENTS) > 0 ? D(PSP_PERF_PRESENT_US) / D(PSP_PERF_PRESENTS) / 1000.0 : 0.0,

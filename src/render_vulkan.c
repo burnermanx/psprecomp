@@ -1525,6 +1525,9 @@ static int resolve_texture(const psp_draw_state *st) {
     vk_pack_entry *pack = pack_lookup(dump_key(data_hash_orig, clut_hash, st->tex_fmt,
                                                st->tex_w, st->tex_h),
                                       st->tex_w, st->tex_h);
+    /* A pack texture larger than one staging slot (12 MiB with frames in flight) cannot be uploaded:
+     * use the game's own texture instead of writing past the slot. */
+    if (pack && (uint64_t)pack->w * (uint64_t)pack->h * 4u > g_tex_cap) pack = NULL;
     int up_w = pack ? pack->w : st->tex_w;
     int up_h = pack ? pack->h : st->tex_h;
     int uv_scale = pack ? up_w / st->tex_w : 1;

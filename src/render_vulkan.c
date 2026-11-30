@@ -73,6 +73,7 @@ typedef struct {
     uint64_t          data_hash;
     uint64_t          last_used;
     uint64_t          batch_used;
+    uint64_t          gpu_seq;       /* the last submit (g_seq) that samples this image */
 
     VkImage           image;
     VkDeviceMemory    memory;
@@ -121,6 +122,22 @@ static VkCommandPool           g_cmd_pool;
 static VkCommandBuffer         g_cmd;
 static VkFence                 g_fence;
 static VkQueryPool             g_query_pool;
+
+/* Frames in flight (direct present only): the guest submits a batch and goes on; it waits for a slot's
+ * fence only when it reuses that slot, g_nfl submits later. Slot k = seq % g_nfl owns a command buffer, a
+ * fence, a query, a region of the vertex buffer and a region of the texture staging. Without direct
+ * present g_nfl is 1 and every submit is retired at once (the old wait). The textures and the target
+ * are shared: see vk_flush (barriers) and alloc_tex_slot (a texture is destroyed only once retired). */
+#define MAX_FL 3
+static int                     g_nfl = 1;
+static int                     g_inflight;
+static uint64_t                g_seq;            /* submits so far */
+static uint64_t                g_done_seq;       /* submits known to have completed (in order) */
+static VkCommandBuffer         g_fl_cmd[MAX_FL];
+static VkFence                 g_fl_fence[MAX_FL];
+static VkQueryPool             g_fl_query[MAX_FL];
+static int                     g_fl_qused[MAX_FL];
+static uint32_t                g_tex_cap = 32u * 1024u * 1024u;   /* staging bytes per slot */
 static int                     g_precise_query;
 
 static VkPhysicalDeviceMemoryProperties g_mem_props;
@@ -191,6 +208,9 @@ static VkBuffer                g_tex_staging_buf;
 static VkDeviceMemory          g_tex_staging_mem;
 static uint8_t                *g_tex_staging_ptr;
 static uint32_t                g_tex_staging_off;
+static vk_vertex              *g_vbo_map;        /* the whole mapping; g_vbo_ptr/g_tex_staging_ptr point into the slot being filled */
+static uint8_t                *g_tex_map;
+static int                     g_cur;            /* the slot the next submit uses: (g_seq + 1) % g_nfl */
 
 /* Descriptors, shaders, and pipelines */
 static VkSampler               g_sampler;
@@ -245,6 +265,30 @@ static VkResult qsubmit(const VkSubmitInfo *si, VkFence f) {
     VkResult r = vkQueueSubmit(g_queue, 1, si, f);
     pthread_mutex_unlock(&g_q_lock);
     return r;
+}
+
+/* Wait until submit `upto` (and so every earlier one: one queue) has completed, and take its pixel count. */
+static void fl_retire(uint64_t upto) {
+    while (g_done_seq < upto) {
+        uint64_t s = g_done_seq + 1;
+        int k = (int)(s % (uint64_t)g_nfl);
+        struct timespec w0, w1;
+        if (psp_perf_on) clock_gettime(CLOCK_MONOTONIC, &w0);
+        vkWaitForFences(g_dev, 1, &g_fl_fence[k], VK_TRUE, UINT64_MAX);
+        if (psp_perf_on) {
+            clock_gettime(CLOCK_MONOTONIC, &w1);
+            psp_perf_add(PSP_PERF_VK_WAIT_US, (uint64_t)((w1.tv_sec - w0.tv_sec) * 1000000LL + (w1.tv_nsec - w0.tv_nsec) / 1000));
+        }
+        if (g_fl_query[k] && g_fl_qused[k]) {
+            uint64_t samples = 0;
+            /* the fence is signalled, so the result is there: no wait bit */
+            if (vkGetQueryPoolResults(g_dev, g_fl_query[k], 0, 1, sizeof(samples), &samples,
+                                      sizeof(samples), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                psp_render_add_pixels(samples);
+            g_fl_qused[k] = 0;
+        }
+        g_done_seq = s;
+    }
 }
 
 static stg_state g_stg_z;
@@ -810,6 +854,7 @@ static int alloc_tex_slot(int w, int h) {
     }
     vk_tex_entry *e = &g_tex_cache[best];
     if (e->used && (e->img_w != w || e->img_h != h)) {
+        fl_retire(e->gpu_seq);   /* a batch still in flight may sample it */
         vkDestroyImageView(g_dev, e->view, NULL);
         vkDestroyImage(g_dev, e->image, NULL);
         vkFreeMemory(g_dev, e->memory, NULL);
@@ -1352,7 +1397,7 @@ static int bga_hold(const psp_draw_state *st, uint64_t data_hash) {
         if (e->batch_used == g_batch_id) vk_flush();
         uint32_t bytes = 512u * 512u * 4u;
         uint32_t off = (g_tex_staging_off + 3u) & ~3u;
-        if (off + bytes > TEX_STAGING_SIZE || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
+        if (off + bytes > g_tex_cap || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
             vk_flush();
             off = (g_tex_staging_off + 3u) & ~3u;
         }
@@ -1508,7 +1553,7 @@ static int resolve_texture(const psp_draw_state *st) {
 
     uint32_t bytes_needed = (uint32_t)up_w * (uint32_t)up_h * 4u;
     uint32_t aligned_off = (g_tex_staging_off + 3u) & ~3u;
-    if (aligned_off + bytes_needed > TEX_STAGING_SIZE || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
+    if (aligned_off + bytes_needed > g_tex_cap || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
         vk_flush();
         aligned_off = (g_tex_staging_off + 3u) & ~3u;
     }
@@ -2253,6 +2298,32 @@ VkPhysicalDeviceProperties chosen_props;
 
     /* Buffers */
     VkMemoryPropertyFlags host_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    /* Frames in flight need the frame to stay on the GPU and no CPU read of it: direct present only.
+     * EMOTIONALSENSE_VK_INFLIGHT=0 turns it off (the old wait per batch), =N sets the slots (2..3). */
+    g_nfl = 1;
+    g_inflight = 0;
+    if (g_direct_ok && RESIDENT) {
+        const char *fe = getenv("EMOTIONALSENSE_VK_INFLIGHT");
+        int n = fe && *fe ? atoi(fe) : MAX_FL;
+        if (n >= 2) { g_nfl = n > MAX_FL ? MAX_FL : n; g_inflight = 1; g_tex_cap = 12u * 1024u * 1024u; }
+    }
+    g_fl_cmd[0] = g_cmd; g_fl_fence[0] = g_fence; g_fl_query[0] = g_query_pool;
+    for (int k = 1; k < g_nfl; k++) {
+        VkCommandBufferAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_cmd_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                     .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1 };
+        if (vkAllocateCommandBuffers(g_dev, &ai, &g_fl_cmd[k]) != VK_SUCCESS ||
+            vkCreateFence(g_dev, &fi, NULL, &g_fl_fence[k]) != VK_SUCCESS) {
+            g_vk_failed = 1;
+            return -1;
+        }
+        vkCreateQueryPool(g_dev, &qi, NULL, &g_fl_query[k]);
+    }
+    g_seq = g_done_seq = 0;
+    g_cur = 1 % g_nfl;
     if (create_buffer("fb", (uint32_t)(VW * VH) * 4u,
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       host_props, 1, &g_fb_staging_buf, &g_fb_staging_mem, (void **)&g_fb_staging_ptr,
@@ -2261,16 +2332,18 @@ VkPhysicalDeviceProperties chosen_props;
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       host_props, 1, &g_zb_staging_buf, &g_zb_staging_mem, (void **)&g_zb_staging_ptr,
                       &g_zb_coh, &g_zb_alloc) != 0 ||
-        create_buffer("vbo", MAX_VBO_VERTS * sizeof(vk_vertex),
+        create_buffer("vbo", (VkDeviceSize)g_nfl * MAX_VBO_VERTS * sizeof(vk_vertex),
                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                      host_props, 0, &g_vbo_buf, &g_vbo_mem, (void **)&g_vbo_ptr, &g_vbo_coh, NULL) != 0 ||
-        create_buffer("tex", TEX_STAGING_SIZE,
+                      host_props, 0, &g_vbo_buf, &g_vbo_mem, (void **)&g_vbo_map, &g_vbo_coh, NULL) != 0 ||
+        create_buffer("tex", (VkDeviceSize)g_nfl * g_tex_cap,
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                      host_props, 0, &g_tex_staging_buf, &g_tex_staging_mem, (void **)&g_tex_staging_ptr,
+                      host_props, 0, &g_tex_staging_buf, &g_tex_staging_mem, (void **)&g_tex_map,
                       &g_tex_coh, NULL) != 0) {
         g_vk_failed = 1;
         return -1;
     }
+    g_vbo_ptr = g_vbo_map + (size_t)g_cur * MAX_VBO_VERTS;
+    g_tex_staging_ptr = g_tex_map + (size_t)g_cur * g_tex_cap;
 
     g_fb_nslots = 1;
     if (!RESIDENT) {
@@ -2542,13 +2615,15 @@ static void vk_flush(void) {
         if (skip_z) psp_perf_count(PSP_PERF_VK_UP_SKIP);
     }
 
-    /* 3. Record command buffer */
-    vkResetCommandBuffer(g_cmd, 0);
+    /* 3. Record command buffer (this submit's slot; g_cur was made free at the end of the last flush) */
+    VkCommandBuffer cmd = g_fl_cmd[g_cur];
+    VkQueryPool qpool = g_fl_query[g_cur];
+    vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo cbbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
-    vkBeginCommandBuffer(g_cmd, &cbbi);
+    vkBeginCommandBuffer(cmd, &cbbi);
 
     /* 3a. Upload any queued textures */
     if (g_num_tex_uploads > 0) {
@@ -2565,22 +2640,23 @@ static void vk_flush(void) {
                 .image = te->image,
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
             };
-            vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            /* A batch submitted earlier may still sample this image: wait for its fragment shaders first. */
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
             VkBufferImageCopy bic = {
-                .bufferOffset = g_tex_uploads[i].staging_offset,
+                .bufferOffset = (VkDeviceSize)g_cur * g_tex_cap + g_tex_uploads[i].staging_offset,
                 .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                 .imageExtent = { (uint32_t)g_tex_uploads[i].w, (uint32_t)g_tex_uploads[i].h, 1 }
             };
-            vkCmdCopyBufferToImage(g_cmd, g_tex_staging_buf, te->image,
+            vkCmdCopyBufferToImage(cmd, g_tex_staging_buf, te->image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
 
             imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             imb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             imb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
             te->layout_ready = 1;
         }
@@ -2619,10 +2695,10 @@ static void vk_flush(void) {
             .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
         }
     };
-    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre_barriers);
 
-    vkCmdCopyBufferToImage(g_cmd, F->buf, g_color_img,
+    vkCmdCopyBufferToImage(cmd, F->buf, g_color_img,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &col_copy);
 
     if (g_batch_has_z) {
@@ -2631,7 +2707,7 @@ static void vk_flush(void) {
             .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
             .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 }
         };
-        vkCmdCopyBufferToImage(g_cmd, g_zb_staging_buf, g_depth_img,
+        vkCmdCopyBufferToImage(cmd, g_zb_staging_buf, g_depth_img,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dep_copy);
     }
 
@@ -2659,13 +2735,30 @@ static void vk_flush(void) {
             .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
         }
     };
-    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
                          0, 0, NULL, 0, NULL, 2, to_att);
     }
 
-    if (g_query_pool) {
-        vkCmdResetQueryPool(g_cmd, g_query_pool, 0, 1);
+    if (qpool) {
+        vkCmdResetQueryPool(cmd, qpool, 0, 1);
+    }
+
+    if (RESIDENT) {
+        /* The target persists between batches, and the previous batch (or the publish copy) may still be
+         * running: its writes and reads of colour and depth come before this batch's. */
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+        };
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
 
     /* 3c. RenderPass */
@@ -2675,13 +2768,13 @@ static void vk_flush(void) {
         .framebuffer = g_framebuffer,
         .renderArea = { { 0, 0 }, { (uint32_t)VW, (uint32_t)VH } }
     };
-    vkCmdBeginRenderPass(g_cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
     VkViewport vp = { 0.0f, 0.0f, (float)VW, (float)VH, 0.0f, 1.0f };
-    vkCmdSetViewport(g_cmd, 0, 1, &vp);
+    vkCmdSetViewport(cmd, 0, 1, &vp);
 
-    VkDeviceSize vbo_off = 0;
-    vkCmdBindVertexBuffers(g_cmd, 0, 1, &g_vbo_buf, &vbo_off);
+    VkDeviceSize vbo_off = (VkDeviceSize)g_cur * MAX_VBO_VERTS * sizeof(vk_vertex);
+    vkCmdBindVertexBuffers(cmd, 0, 1, &g_vbo_buf, &vbo_off);
 
     int query_active = 0, query_used = 0;
 
@@ -2691,26 +2784,26 @@ static void vk_flush(void) {
 
     for (int i = 0; i < g_num_cmds; i++) {
         const vk_draw_cmd *dc = &g_cmds[i];
-        if (g_query_pool) {
+        if (qpool) {
             if (dc->count_pixels && !query_active && !query_used) {
-                vkCmdBeginQuery(g_cmd, g_query_pool, 0, g_precise_query ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+                vkCmdBeginQuery(cmd, qpool, 0, g_precise_query ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                 query_active = 1;
                 query_used = 1;
             } else if (!dc->count_pixels && query_active) {
-                vkCmdEndQuery(g_cmd, g_query_pool, 0);
+                vkCmdEndQuery(cmd, qpool, 0);
                 query_active = 0;
             }
         }
         if (dc->pipe_key != last_pipe_key) {
             VkPipeline pipe = get_pipeline(dc->pipe_key);
             if (!pipe) continue;
-            vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             last_pipe_key = dc->pipe_key;
         }
         const int want_tex = dc->tex_slot * 2 + (dc->tex_filter ? 1 : 0);
         if (want_tex != last_tex) {
             vk_tex_entry *te = &g_tex_cache[dc->tex_slot];
-            vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     g_pipe_layout, 0, 1,
                                     dc->tex_filter ? &te->desc_set_linear : &te->desc_set, 0, NULL);
             last_tex = want_tex;
@@ -2719,20 +2812,20 @@ static void vk_flush(void) {
             dc->sc_w != last_sc[2] || dc->sc_h != last_sc[3]) {
             VkRect2D sc = { { dc->sc_x * g_scale, dc->sc_y * g_scale },
                             { (uint32_t)(dc->sc_w * g_scale), (uint32_t)(dc->sc_h * g_scale) } };
-            vkCmdSetScissor(g_cmd, 0, 1, &sc);
+            vkCmdSetScissor(cmd, 0, 1, &sc);
             last_sc[0] = dc->sc_x; last_sc[1] = dc->sc_y;
             last_sc[2] = dc->sc_w; last_sc[3] = dc->sc_h;
         }
-        vkCmdSetBlendConstants(g_cmd, dc->blend_const);
-        vkCmdPushConstants(g_cmd, g_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+        vkCmdSetBlendConstants(cmd, dc->blend_const);
+        vkCmdPushConstants(cmd, g_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(vk_push_constants), &dc->pc);
-        vkCmdDraw(g_cmd, dc->vert_count, 1, dc->first_vert, 0);
+        vkCmdDraw(cmd, dc->vert_count, 1, dc->first_vert, 0);
     }
 
     if (query_active) {
-        vkCmdEndQuery(g_cmd, g_query_pool, 0);
+        vkCmdEndQuery(cmd, qpool, 0);
     }
-    vkCmdEndRenderPass(g_cmd);
+    vkCmdEndRenderPass(cmd);
 
     /* 3d. Copy attachments back to staging. Only at 1x: at N > 1 the frame
      * reaches the window through vk_copy_frame() at present time. */
@@ -2761,11 +2854,11 @@ static void vk_flush(void) {
             .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
         }
     };
-    vkCmdPipelineBarrier(g_cmd,
+    vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, post_barriers);
 
-    vkCmdCopyImageToBuffer(g_cmd, g_color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdCopyImageToBuffer(cmd, g_color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            F->buf, 1, &col_copy);
     if (g_batch_has_z && g_batch_zwrite) {
         VkBufferImageCopy dep_copy = {
@@ -2773,7 +2866,7 @@ static void vk_flush(void) {
             .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
             .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 }
         };
-        vkCmdCopyImageToBuffer(g_cmd, g_depth_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vkCmdCopyImageToBuffer(cmd, g_depth_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                g_zb_staging_buf, 1, &dep_copy);
     }
 
@@ -2782,35 +2875,26 @@ static void vk_flush(void) {
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT
     };
-    vkCmdPipelineBarrier(g_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_mb, 0, NULL, 0, NULL);
     }
 
-    vkEndCommandBuffer(g_cmd);
+    vkEndCommandBuffer(cmd);
 
-    /* 4. Submit & Wait */
-    vkResetFences(g_dev, 1, &g_fence);
+    /* 4. Submit. Without frames in flight, wait for it now (what the CPU reads below needs it); with them,
+     * the wait comes when the slot is reused (fl_retire). */
+    uint64_t seq = ++g_seq;
+    vkResetFences(g_dev, 1, &g_fl_fence[g_cur]);
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
-        .pCommandBuffers = &g_cmd
+        .pCommandBuffers = &cmd
     };
-    qsubmit(&si, g_fence);
-    struct timespec w0, w1;
-    if (psp_perf_on) clock_gettime(CLOCK_MONOTONIC, &w0);
-    vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, UINT64_MAX);
-
-    if (g_query_pool && query_used) {
-        uint64_t samples = 0;
-        if (vkGetQueryPoolResults(g_dev, g_query_pool, 0, 1, sizeof(samples), &samples,
-                                  sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            psp_render_add_pixels(samples);
-        }
-    }
-    if (psp_perf_on) {
-        clock_gettime(CLOCK_MONOTONIC, &w1);
-        psp_perf_add(PSP_PERF_VK_WAIT_US, (uint64_t)((w1.tv_sec - w0.tv_sec) * 1000000LL + (w1.tv_nsec - w0.tv_nsec) / 1000));
-    }
+    qsubmit(&si, g_fl_fence[g_cur]);
+    g_fl_qused[g_cur] = query_used;
+    for (int i = 0; i < MAX_TEX_CACHE; i++)
+        if (g_tex_cache[i].used && g_tex_cache[i].batch_used == g_batch_id) g_tex_cache[i].gpu_seq = seq;
+    if (!g_inflight) fl_retire(seq);
 
     if (have_rect && !RESIDENT) {
         VkDeviceSize fo = ((VkDeviceSize)dy0 * FB_W + dx0) * 4u, fe = ((VkDeviceSize)(dy1 - 1) * FB_W + dx1) * 4u;
@@ -2888,6 +2972,12 @@ static void vk_flush(void) {
     g_batch_id++;
     g_dirty_x0 = FB_W; g_dirty_y0 = FB_H;
     g_dirty_x1 = 0;    g_dirty_y1 = 0;
+
+    /* The next batch fills the next slot's vertex and texture regions: make sure its last user is done. */
+    g_cur = (int)((g_seq + 1) % (uint64_t)g_nfl);
+    if (g_seq + 1 > (uint64_t)g_nfl) fl_retire(g_seq + 1 - (uint64_t)g_nfl);
+    g_vbo_ptr = g_vbo_map + (size_t)g_cur * MAX_VBO_VERTS;
+    g_tex_staging_ptr = g_tex_map + (size_t)g_cur * g_tex_cap;
 }
 
 /* ---- Backend interface methods ------------------------------------------- */
@@ -3103,6 +3193,7 @@ static void vk_finish(void) {
  * presented frame. Only the window and captures read it. */
 static void vk_copy_frame(void) {
     if (!g_vk_inited || !RESIDENT) return;
+    fl_retire(g_seq);   /* the frame is read on the CPU: everything submitted has to be done (and the slot-0 buffer free) */
     VkCommandBufferBeginInfo cbbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT

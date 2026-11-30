@@ -139,6 +139,7 @@ static VkQueryPool             g_fl_query[MAX_FL];
 static int                     g_fl_qused[MAX_FL];
 static uint32_t                g_tex_cap = 32u * 1024u * 1024u;   /* staging bytes per slot */
 static int                     g_precise_query;
+static int                     g_pixel_query = 1;
 
 /* GPU timestamps (EMOTIONALSENSE_PERF=1 only records them): where the GPU time of a frame goes. A pool per
  * submit slot (3 stamps: start, end of the texture uploads, end of the render pass), one for the publish
@@ -2253,6 +2254,17 @@ VkPhysicalDeviceProperties chosen_props;
         .queryCount = 1
     };
     vkCreateQueryPool(g_dev, &qpci, NULL, &g_query_pool);
+    /* The pixel count (an occlusion query around the batch's draws) is diagnostics only. On Adreno an
+     * active occlusion query is a known reason for the driver to render to system memory instead of
+     * on-chip tiles; Android leaves it off. EMOTIONALSENSE_VK_PIXEL_QUERY=0|1 overrides. */
+    {
+        const char *pq = getenv("EMOTIONALSENSE_VK_PIXEL_QUERY");
+#ifdef __ANDROID__
+        g_pixel_query = pq && *pq ? *pq != '0' : 0;
+#else
+        g_pixel_query = pq && *pq ? *pq != '0' : 1;
+#endif
+    }
 
     /* Attachments */
     g_scale = psp_render_scale < 1 ? 1 : psp_render_scale > 4 ? 4 : psp_render_scale;
@@ -2660,7 +2672,7 @@ static void vk_flush(void) {
 
     /* 3. Record command buffer (this submit's slot; g_cur was made free at the end of the last flush) */
     VkCommandBuffer cmd = g_fl_cmd[g_cur];
-    VkQueryPool qpool = g_fl_query[g_cur];
+    VkQueryPool qpool = g_pixel_query ? g_fl_query[g_cur] : VK_NULL_HANDLE;
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo cbbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,

@@ -45,6 +45,7 @@ enum {
     PSP_PERF_PRESENT_WAIT_US, /* ... of which waiting: fences, acquire, the present call */
     PSP_PERF_OVERLAY_RB,    /* frames read back from the GPU for an overlay that patches the frame */
     PSP_PERF_VK_WAIT_US,    /* time vk_flush spent waiting for the GPU (fence + query), guest thread blocked */
+    PSP_PERF_PREEMPT,       /* a loop back-edge gave the CPU to a thread of better priority */
     PSP_PERF_PUB_WAIT_US,   /* time the guest thread waited for the previous publish copy (the GPU finishing the frame before) */
     PSP_PERF_N
 };
@@ -54,6 +55,7 @@ enum { PSP_GPU_UPLOAD, PSP_GPU_BATCH, PSP_GPU_PUBLISH, PSP_GPU_BLIT, PSP_GPU_OVE
 void psp_perf_gpu(int stage, uint64_t ns);
 void psp_perf_frame(void);              /* once per guest vblank */
 void psp_perf_audio_cb(uint64_t gap_us);
+void psp_perf_hold(uint64_t us);        /* the baton was held this long without a handover (keeps the maximum) */
 
 /* HLE side: which call is the running thread inside, so a park can be charged
  * to it. */

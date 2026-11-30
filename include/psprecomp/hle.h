@@ -343,6 +343,7 @@ void psp_intr_tick(void);
 /* 0 until a game registers a handler, and the first number worth looking at
  * when a wait never ends. */
 int      psp_intr_handlers(void);      /* registered */
+int      psp_intr_delivering(void);    /* a handler is running */
 int      psp_intr_enabled(void);       /* registered *and* enabled */
 uint64_t psp_intr_deliveries(void);
 uint64_t psp_intr_vblanks(void);

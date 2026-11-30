@@ -41,6 +41,12 @@ void psp_dispatch(uint32_t addr);
  * handler, a constructor). Pushes a host frame: the guest's `jr $ra` at its end
  * is a return whatever $ra holds, and no unwind crosses it. */
 void psp_call_from_host(uint32_t addr);
+int  psp_host_call_depth(void);   /* nested psp_call_from_host calls on this host thread */
+
+/* Preemption at loop back-edges (threadman.c, round 38h): generated code reads
+ * the flag on every backward branch and calls the point when it is set. */
+extern volatile int psp_preempt_req;
+void psp_preempt_point(void);
 
 /* What a `jr $ra` to `ra` is. On the hardware it is just a jump; recompiled,
  * calls are C calls, so it is one of three things:

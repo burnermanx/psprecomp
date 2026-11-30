@@ -220,10 +220,15 @@ void psp_dispatch_set_budget(uint64_t calls, void (*on_exceeded)(void)) {
 
 uint64_t psp_dispatch_calls(void) { return g_calls; }
 
+static _Thread_local int g_host_call_depth;
+int psp_host_call_depth(void) { return g_host_call_depth; }
+
 void psp_call_from_host(uint32_t addr) {
     psp_frame f = { 0, psp_cpu.frame };
     psp_cpu.frame = &f;
+    g_host_call_depth++;
     psp_dispatch(addr);
+    g_host_call_depth--;
     psp_cpu.frame = f.prev;
     psp_cpu.unwind = 0;              /* no unwind crosses a host frame */
 }

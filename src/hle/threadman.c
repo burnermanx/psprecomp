@@ -146,6 +146,7 @@ typedef struct {
     int             woken;        /* consumed by the park */
     int             host_joinable;
 #endif
+    int             wants_cpu;    /* sitting in baton_wait_free_locked (g_baton_m guards it) */
     int             waiting;      /* 1 while parked */
     int             wait_kind;
 
@@ -399,10 +400,54 @@ static uint64_t g_trace_n;
     } \
 } while (0)
 
+#if !PSPRECOMP_REAL_THREADS
+volatile int psp_preempt_req;
+#endif
 #if PSPRECOMP_REAL_THREADS
+/* ---- preemption at loop back-edges (round 38h) -----------------------------
+ *
+ * The PSP's kernel is preemptive by priority: a sound thread that becomes ready
+ * interrupts a lower-priority thread that is busy loading, and the music goes on.
+ * Here the baton changes hands only inside firmware calls, so a guest thread that
+ * computes for 150 ms (the loading of a song) keeps the sound threads waiting
+ * for 150 ms and the audio ring (70 ms) runs dry. The generated code marks every
+ * loop back-edge with PSP_LOOP, which reads `psp_preempt_req`; when it is set it
+ * calls psp_preempt_point(), which hands the CPU to the waiting thread(s) of
+ * strictly higher priority and takes it back once they are done.
+ *
+ * Who sets the flag: a thread that wants the CPU and has a better priority than
+ * the owner, once the owner has held the baton for g_preempt_us. It does so
+ * from its own wait for the baton (a timed wait), so there is no watcher thread.
+ * Who may not be preempted: a thread with interrupts masked, inside a callback
+ * or an interrupt handler or any other host-to-guest call but the thread's own
+ * entry (those run inside a firmware call, with HLE state half-way), the boot
+ * thread (the host's loop), and every thread under EMOTIONALSENSE_CLOCK=virtual
+ * (the deterministic runs must not change). EMOTIONALSENSE_PREEMPT=0 turns it off;
+ * EMOTIONALSENSE_PREEMPT_US=<us> is the hold limit (default 3000). */
+volatile int psp_preempt_req;
+static int              g_preempt_on;
+static uint64_t         g_preempt_us = 3000;
+static psp_thread      *g_baton_owner;     /* who holds the baton (NULL: unknown) */
+static uint64_t         g_owner_since_us;  /* when it took it (only kept while g_track_hold) */
+static int              g_track_hold;      /* preemption on, or the perf log on */
+static uint64_t         g_preempts, g_preempt_skips;
+
+/* A waiter's priority for the purpose of preempting: the boot thread is the
+ * host's loop, not a guest thread, and never triggers a preemption. */
+static int waiter_prio(const psp_thread *t) {
+    return t == &g_thread[MAX_THREADS - 1] ? 0x7fffffff : (int)t->priority;
+}
+
+/* g_baton_m held; the caller has just set g_baton_owned. */
+static void baton_owner_set_locked(void) {
+    g_baton_owner = g_tls_me;
+    if (g_track_hold) g_owner_since_us = host_deadline_us();
+}
+
 /* g_baton_m held. The baton is free: tell the one thread that will take it,
  * and the parkers that may now be able to run. */
 static void baton_free_locked(void) {
+    if (psp_perf_on && g_baton_owned) psp_perf_hold(host_deadline_us() - g_owner_since_us);
     g_baton_owned = 0;
     if (g_baton_targeted) {
         if (g_acq_sleepers) host_cond_signal(&g_baton_cv);
@@ -415,14 +460,39 @@ static void baton_free_locked(void) {
 /* The condition a handover waiter sleeps on. */
 static host_cond *ho_cv(void) { return g_baton_targeted ? &g_ho_cv : &g_baton_cv; }
 
-/* g_baton_m held. Sleep until the baton is free (and it is ours to take). */
+/* g_baton_m held; `me` is waiting for the CPU (in baton_wait_free_locked or in a
+ * park's handover wait). Returns when to look again, 0 if never: with
+ * preemption on the wait is always timed, because the owner may change while we
+ * sleep (a park that takes the baton back does not wake the waiters), so "is the
+ * owner worse than me, and has it held long enough" is asked again every
+ * g_preempt_us. If so, this is where the owner is asked to yield. */
+static uint64_t preempt_arm_locked(psp_thread *me) {
+    if (!g_preempt_on || !me || waiter_prio(me) == 0x7fffffff) return 0;
+    uint64_t now = host_deadline_us(), dl = now + g_preempt_us;
+    if (g_baton_owned && g_baton_owner && waiter_prio(me) < (int)g_baton_owner->priority) {
+        uint64_t due = g_owner_since_us + g_preempt_us;
+        if (now >= due) { __atomic_store_n(&psp_preempt_req, 1, __ATOMIC_RELAXED); }
+        else if (due < dl) dl = due;
+    }
+    return dl;
+}
+
+/* g_baton_m held. Sleep until the baton is free (and it is ours to take). If we
+ * have a better priority than the owner, the sleep is timed: when the owner has
+ * held the baton for g_preempt_us the wait asks it to yield (psp_preempt_req) and
+ * asks again every g_preempt_us until it does. */
 static void baton_wait_free_locked(void) {
+    psp_thread *me = g_tls_me;
+    if (me) me->wants_cpu = 1;
     while (g_baton_owned) {
+        uint64_t dl = preempt_arm_locked(me);
         g_acq_sleepers++;
-        host_cond_wait(&g_baton_cv, &g_baton_m);
+        if (dl) host_cond_until(&g_baton_cv, &g_baton_m, dl);
+        else    host_cond_wait(&g_baton_cv, &g_baton_m);
         g_acq_sleepers--;
         if (psp_perf_on) { psp_perf_count(PSP_PERF_BATON_WAKE); if (g_baton_owned) psp_perf_count(PSP_PERF_BATON_USELESS); }
     }
+    if (me) me->wants_cpu = 0;
 }
 
 static void baton_acquire(void) {
@@ -432,6 +502,7 @@ static void baton_acquire(void) {
     baton_wait_free_locked();
     g_baton_waiters--;
     g_baton_owned = 1;
+    baton_owner_set_locked();
     g_baton_takes++;
     g_tls_depth = 1;
     g_switches++;
@@ -488,14 +559,20 @@ static int cpu_wanted_locked(void) {
 static int handover_wait_locked(void) {
     uint64_t dl = host_deadline_us() + HANDOVER_CAP_US;
 
+    psp_thread *me = g_tls_me;
+    int expired = 0;
+
     if (psp_perf_on) psp_perf_count(PSP_PERF_HANDOVER_WAIT);
+    if (me) me->wants_cpu = 1;       /* a parker coming back is ready: it may ask the owner to yield */
     while (cpu_wanted_locked()) {
+        uint64_t arm = preempt_arm_locked(me), until = arm && arm < dl ? arm : dl;
         g_ho_sleepers++;
-        int timed_out = host_cond_until(ho_cv(), &g_baton_m, dl);
+        int timed_out = host_cond_until(ho_cv(), &g_baton_m, until);
         g_ho_sleepers--;
-        if (timed_out) return 1;
+        if (timed_out && host_deadline_us() >= dl) { expired = 1; break; }
     }
-    return 0;
+    if (me) me->wants_cpu = 0;
+    return expired;
 }
 
 /* Give the CPU away and wait to be woken, or for `real_us` of host time
@@ -553,6 +630,7 @@ static int park_us_timed(uint64_t timeout_us, uint64_t real_us) {
         if (cpu_wanted_locked()) { expired = handover_wait_locked(); handed = 1; }
         baton_wait_free_locked();
         g_baton_owned = 1;
+        baton_owner_set_locked();
         g_switches++;
         host_mutex_unlock(&g_baton_m);
         g_tls_depth = depth;
@@ -574,6 +652,59 @@ static int park_us_timed(uint64_t timeout_us, uint64_t real_us) {
     return woken;
 }
 
+/* A thread of strictly better priority than `me` is ready (g_baton_m held):
+ * waiting for the CPU, or started and never run. */
+static int better_waiter_locked(const psp_thread *me) {
+    for (int i = 0; i < MAX_THREADS; i++) {
+        const psp_thread *w = &g_thread[i];
+        if (!w->used || w == me) continue;
+        if ((w->wants_cpu || w->cpu_pending) && waiter_prio(w) < (int)me->priority) return 1;
+    }
+    return 0;
+}
+
+/* The loop back-edge of generated code, with psp_preempt_req set. */
+void psp_preempt_point(void) {
+    __atomic_store_n(&psp_preempt_req, 0, __ATOMIC_RELAXED);
+    psp_thread *t = g_tls_me;
+    if (!g_preempt_on || !t || g_tls_depth <= 0 || t == &g_thread[MAX_THREADS - 1]) return;
+    if (g_tls_intr_depth > 0 || g_cb_delivering || psp_intr_delivering() || psp_host_call_depth() > 1) {
+        g_preempt_skips++;
+        return;
+    }
+    int depth = g_tls_depth;
+    host_mutex_lock(&g_baton_m);
+    if (!better_waiter_locked(t)) { host_mutex_unlock(&g_baton_m); return; }
+
+    t->ctx = psp_cpu;                   /* the context switch, as in a park */
+    g_current = NULL;
+    baton_free_locked();
+    g_tls_depth = 0;
+    TRACE_SCHED("preempt: %s\n", t->name);
+
+    /* Take the CPU back once nobody better wants it and the baton is free. Until
+     * then the better thread runs; the cap is the handover's, and it is only a
+     * guard against a thread that never lets go. */
+    uint64_t dl = host_deadline_us() + HANDOVER_CAP_US;
+    while (g_baton_owned || better_waiter_locked(t)) {
+        g_ho_sleepers++;
+        int to = host_cond_until(ho_cv(), &g_baton_m, dl);
+        g_ho_sleepers--;
+        if (to) break;
+    }
+    baton_wait_free_locked();
+    g_baton_owned = 1;
+    baton_owner_set_locked();
+    g_switches++;
+    host_mutex_unlock(&g_baton_m);
+    g_tls_depth = depth;
+    psp_cpu = t->ctx;
+    g_current = t;
+    g_preempts++;
+    g_handovers++;
+    if (psp_perf_on) psp_perf_count(PSP_PERF_PREEMPT);
+}
+
 static int park_us(uint64_t timeout_us) {
     /* Virtual mode must not wait on the host clock: a real 400 us per park is
      * what made two runs differ by a frame. */
@@ -583,6 +714,7 @@ static int park_us(uint64_t timeout_us) {
 }
 
 #else
+void psp_preempt_point(void) { psp_preempt_req = 0; }
 /* Inline mode has no host threads and never waits in real time. */
 static int park_us(uint64_t timeout_us) {
     g_vtime_us += timeout_us;
@@ -710,12 +842,19 @@ void psp_threadman_reset(void) {
     host_mutex_unlock(&g_baton_m);
     g_baton_waiters = 0;
     g_baton_takes = 0;
+    g_preempts = g_preempt_skips = 0;
+    psp_preempt_req = 0;
 #endif
     g_tls_depth = 1;
     g_created = g_started = 0;
     g_tls_intr_depth = 0;
 
     boot_record();
+#if PSPRECOMP_REAL_THREADS
+    host_mutex_lock(&g_baton_m);
+    baton_owner_set_locked();           /* the boot thread */
+    host_mutex_unlock(&g_baton_m);
+#endif
 }
 
 void psp_threadman_init(void) {
@@ -725,6 +864,15 @@ void psp_threadman_init(void) {
     const char *clk = getenv("EMOTIONALSENSE_CLOCK");
     g_clock_virtual = clk && !strcmp(clk, "virtual");
     g_boot_mono_us = mono_us();
+#if PSPRECOMP_REAL_THREADS
+    {
+        const char *pe = getenv("EMOTIONALSENSE_PREEMPT");
+        g_preempt_on = !g_clock_virtual && !(pe && pe[0] == '0');
+        const char *pu = getenv("EMOTIONALSENSE_PREEMPT_US");
+        if (pu && *pu) { long n = atol(pu); if (n >= 200 && n <= 100000) g_preempt_us = (uint64_t)n; }
+        g_track_hold = 1;   /* one clock read per acquisition; the perf log may start later */
+    }
+#endif
     psp_threadman_reset();
     trace_sched_enable();
 }

@@ -22,7 +22,7 @@ int psp_perf_on;
 
 static uint64_t g_ctr[PSP_PERF_N];
 static uint64_t g_frames, g_frame_dt_sum, g_frame_dt_max, g_frame_last_us;
-static uint64_t g_cb_gap_max;
+static uint64_t g_cb_gap_max, g_hold_max;
 static FILE *g_file;
 static pthread_t g_thr;
 static volatile int g_stop, g_started;
@@ -51,6 +51,11 @@ void psp_perf_audio_cb(uint64_t gap_us) {
     psp_perf_count(PSP_PERF_CB);
     uint64_t m = __atomic_load_n(&g_cb_gap_max, __ATOMIC_RELAXED);
     while (gap_us > m && !__atomic_compare_exchange_n(&g_cb_gap_max, &m, gap_us, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+void psp_perf_hold(uint64_t us) {
+    uint64_t m = __atomic_load_n(&g_hold_max, __ATOMIC_RELAXED);
+    while (us > m && !__atomic_compare_exchange_n(&g_hold_max, &m, us, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
 
 static void emit_line(const char *s) {
@@ -95,6 +100,7 @@ static void report(int n, uint64_t dt_us) {
     uint64_t sum = __atomic_exchange_n(&g_frame_dt_sum, 0, __ATOMIC_RELAXED);
     uint64_t mx = __atomic_exchange_n(&g_frame_dt_max, 0, __ATOMIC_RELAXED);
     uint64_t gap = __atomic_exchange_n(&g_cb_gap_max, 0, __ATOMIC_RELAXED);
+    uint64_t hold = __atomic_exchange_n(&g_hold_max, 0, __ATOMIC_RELAXED);
     uint64_t nfr = fr - fr_snap;
     uint64_t sw = psp_threadman_switches();
     uint64_t ab = 0, au = 0; uint32_t lmin = 0, lmax = 0;
@@ -110,13 +116,13 @@ static void report(int n, uint64_t dt_us) {
     char line[1536];
     snprintf(line, sizeof line,
              "perf[%d]: vblank/s=%.1f switches/s=%.0f parks/s=%.0f park_to/s=%.0f baton_wake/s=%.0f "
-             "baton_useless/s=%.0f handover_wait/s=%.0f frame_ms avg=%.2f max=%.2f | "
+             "baton_useless/s=%.0f handover_wait/s=%.0f preempt/s=%.0f hold_max_ms=%.1f frame_ms avg=%.2f max=%.2f | "
              "vk flush/s=%.0f full/s=%.0f gpu_wait_ms/s=%.1f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
              "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f pub_wait_ms/s=%.1f | "
              "gpu_ms/frame upload=%.2f/%.2f batch=%.2f/%.2f publish=%.2f/%.2f blit=%.2f/%.2f overlay=%.2f/%.2f (avg/max) | "
              "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
              n, (double)nfr / sec, (double)(sw - sw_snap) / sec, D(PSP_PERF_PARK), D(PSP_PERF_PARK_TIMEOUT),
-             D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT),
+             D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT), D(PSP_PERF_PREEMPT), hold / 1000.0,
              nfr ? sum / 1000.0 / (double)nfr : 0.0, mx / 1000.0,
              D(PSP_PERF_VK_FLUSH), D(PSP_PERF_VK_FULL), D(PSP_PERF_VK_WAIT_US) / 1000.0, D(PSP_PERF_VK_UP_BYTES) / 1048576.0, D(PSP_PERF_VK_UP_SKIP),
              D(PSP_PERF_VK_RB_BYTES) / 1048576.0, D(PSP_PERF_VK_RB_SKIP), D(PSP_PERF_PRESENT_BYTES) / 1048576.0,

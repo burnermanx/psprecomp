@@ -7,6 +7,12 @@ the time, and none were added afterwards.
 
 ### Unreleased
 
+- **Preemption at loop back-edges.** `PSP_LOOP` (every backward branch, now also a backward `j`) tests `psp_preempt_req` and calls
+  `psp_preempt_point()`: a waiting thread of strictly better priority asks the baton owner to yield after `EMOTIONALSENSE_PREEMPT_US`
+  (default 3000), the owner hands over and takes the CPU back. Off with `EMOTIONALSENSE_PREEMPT=0` and under the virtual clock; not
+  applied with interrupts masked, in callbacks and handlers (`psp_host_call_depth`, `psp_intr_delivering`) or to the boot thread. The
+  generated C changes. Performance log: `preempt/s`, `hold_max_ms`.
+
 - **Vulkan: direct present.** The window can be a Vulkan window (`SDL_WINDOW_VULKAN`) and the renderer presents on it through
   its own swapchain: the frame is copied on the GPU into a front image and blitted into the swapchain (aspect kept, whole
   multiples when they fit), the host overlay is drawn over it as an alpha texture uploaded only when it changes (an overlay that

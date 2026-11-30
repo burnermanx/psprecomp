@@ -1074,6 +1074,7 @@ static void emit_function(ectx *c, const a_func *fn) {
         if (in.is_jump) {                        /* j */
             if (have_slot || taken_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
             if (owned_by(an, in.target, owner) && !is_function(an, in.target)) {
+                if (in.target <= a) fprintf(f, "    PSP_LOOP(0x%08Xu);\n", in.target);
                 fprintf(f, "    goto L_%08X;\n", in.target);
             } else {
                 emit_static_call_tail(c, in.target);  /* tail call, and it must stay one */
@@ -1193,7 +1194,7 @@ static void emit_header(FILE *f, const ectx *c, const emit_opts *o) {
         "#  define PSP_MARK(a)  psp_trace_mark(a)\n"
         "#else\n"
         "#  define PSP_ENTER(a) ((void)0)\n"
-        "#  define PSP_LOOP(a)  ((void)0)\n"
+        "#  define PSP_LOOP(a)  do { if (__builtin_expect(psp_preempt_req, 0)) psp_preempt_point(); } while (0)\n"
         "#  define PSP_SP_ENTER()  ((void)0)\n"
         "#  define PSP_SP_CHECK(a) ((void)0)\n"
         "#  define PSP_SP_LEAVE(a) ((void)0)\n"

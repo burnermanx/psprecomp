@@ -181,6 +181,8 @@ void psp_intr_tick(void) {
     g_delivering = 0;
 }
 
+int psp_intr_delivering(void) { return g_delivering; }
+
 int psp_intr_handlers(void) {
     int n = 0;
     for (int i = 0; i < MAX_SUBINTR; i++) if (g_sub[i].used) n++;

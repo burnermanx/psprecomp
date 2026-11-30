@@ -73,15 +73,76 @@ void psp_mem_watch_write(uint32_t addr);
 void psp_mem_watch_read(uint32_t addr);
 int psp_mem_watch_hits(void);
 
-uint8_t  psp_read8 (uint32_t addr);
-uint16_t psp_read16(uint32_t addr);
-uint32_t psp_read32(uint32_t addr);
-float    psp_read_f32(uint32_t addr);
+/* Out-of-line accessors: every case (unmapped, VRAM, scratchpad, watches, a straddling access). */
+uint8_t  psp_read8_slow (uint32_t addr);
+uint16_t psp_read16_slow(uint32_t addr);
+uint32_t psp_read32_slow(uint32_t addr);
+float    psp_read_f32_slow(uint32_t addr);
+void psp_write8_slow (uint32_t addr, uint8_t  val);
+void psp_write16_slow(uint32_t addr, uint16_t val);
+void psp_write32_slow(uint32_t addr, uint32_t val);
+void psp_write_f32_slow(uint32_t addr, float val);
 
-void psp_write8 (uint32_t addr, uint8_t  val);
-void psp_write16(uint32_t addr, uint16_t val);
-void psp_write32(uint32_t addr, uint32_t val);
-void psp_write_f32(uint32_t addr, float val);
+/* Fast path, inlined into the recompiled code: the module image and main RAM (where nearly every
+ * guest access lands) resolve to a plain load/store. It gives exactly what the slow path gives:
+ * the same region order (module first), the same bounds, and the same write tracking. Anything
+ * else, or any active read/write watch (`slow`), takes the slow path. The page ids below are the
+ * slow path's own (mem.c, "Write tracking"). */
+typedef struct {
+    uint8_t  *mod;          /* module image (NULL = none) */
+    uint32_t  mod_base, mod_size;
+    uint8_t  *ram;          /* psp_mem.ram */
+    uint32_t  ram_size;     /* bytes of RAM the slow path maps at 0x08000000 */
+    uint32_t  mod_page0;    /* page id of the module's first page */
+    uint32_t  mod_pages;    /* module pages that are tracked */
+    int       slow;         /* a read or write watch is set: always take the slow path */
+    uint8_t  *wt_watched;   /* per page: 1 = writes are counted */
+    uint32_t *wt_count;     /* per page: write counter */
+} psp_mem_fast_t;
+extern psp_mem_fast_t psp_mem_fast;
+
+/* Host pointer for an access of `w` bytes, or NULL for the slow path. *page = tracking page id. */
+static inline uint8_t *psp_mem_fast_ptr(uint32_t addr, uint32_t w, uint32_t *page) {
+    const uint32_t a = addr & 0x3FFFFFFFu;
+    uint32_t off = a - psp_mem_fast.mod_base;
+    if (psp_mem_fast.mod_size && off < psp_mem_fast.mod_size) {      /* a >= base, as the slow path */
+        if (off + w > psp_mem_fast.mod_size || (off >> 12) != ((off + w - 1u) >> 12)) return NULL;
+        if ((off >> 12) >= psp_mem_fast.mod_pages) return NULL;
+        *page = psp_mem_fast.mod_page0 + (off >> 12);
+        return psp_mem_fast.mod + off;
+    }
+    off = a - 0x08000000u;
+    if (off < psp_mem_fast.ram_size) {
+        if (off + w > psp_mem_fast.ram_size || (off >> 12) != ((off + w - 1u) >> 12)) return NULL;
+        *page = off >> 12;
+        return psp_mem_fast.ram + off;
+    }
+    return NULL;
+}
+
+#define PSP_MEM_FAST_READ(TYPE, NAME)                                                   \
+    static inline TYPE NAME(uint32_t addr) {                                            \
+        uint32_t pg;                                                                    \
+        uint8_t *p = psp_mem_fast.slow ? NULL : psp_mem_fast_ptr(addr, sizeof(TYPE), &pg); \
+        if (!p) return NAME##_slow(addr);                                               \
+        TYPE v; memcpy(&v, p, sizeof v); return v;                                      \
+    }
+#define PSP_MEM_FAST_WRITE(TYPE, NAME)                                                  \
+    static inline void NAME(uint32_t addr, TYPE val) {                                  \
+        uint32_t pg;                                                                    \
+        uint8_t *p = psp_mem_fast.slow ? NULL : psp_mem_fast_ptr(addr, sizeof(TYPE), &pg); \
+        if (!p) { NAME##_slow(addr, val); return; }                                     \
+        if (psp_mem_fast.wt_watched[pg]) psp_mem_fast.wt_count[pg]++;                   \
+        memcpy(p, &val, sizeof val);                                                    \
+    }
+PSP_MEM_FAST_READ(uint8_t,  psp_read8)
+PSP_MEM_FAST_READ(uint16_t, psp_read16)
+PSP_MEM_FAST_READ(uint32_t, psp_read32)
+PSP_MEM_FAST_READ(float,    psp_read_f32)
+PSP_MEM_FAST_WRITE(uint8_t,  psp_write8)
+PSP_MEM_FAST_WRITE(uint16_t, psp_write16)
+PSP_MEM_FAST_WRITE(uint32_t, psp_write32)
+PSP_MEM_FAST_WRITE(float,    psp_write_f32)
 
 /* Write tracking, for host caches derived from guest memory. psp_mem_stamp(addr, len) starts
  * counting the writes to the pages of the range and returns a stamp, or UINT64_MAX when the range

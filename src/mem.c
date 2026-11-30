@@ -12,6 +12,7 @@
 #include <stdlib.h>
 
 psp_memory psp_mem;
+psp_mem_fast_t psp_mem_fast;
 uint64_t   psp_mem_bad_access;
 
 /* The loaded module image, for a PRX linked outside the RAM window. */
@@ -40,9 +41,29 @@ static uint32_t g_module_base, g_module_size;
 static uint8_t  g_wt_watched[WT_PAGES];
 static uint32_t g_wt_count[WT_PAGES];
 
+/* Refresh the inlined fast path's copy of the map (mem.h). */
+static void fast_sync(void);
+static uint32_t g_wwatch;   /* defined with the watches below */
+static uint32_t g_rwatch;
+
 static void wt_reset(void) {
     memset(g_wt_watched, 0, sizeof g_wt_watched);
     memset(g_wt_count, 0, sizeof g_wt_count);
+}
+
+static void fast_sync(void) {
+    psp_mem_fast_t f = {0};
+    f.mod = g_module_size ? g_module : NULL;
+    f.mod_base = g_module_base;
+    f.mod_size = g_module_size;
+    f.ram = psp_mem.ram;
+    f.ram_size = psp_mem.ram ? PSP_RAM_SIZE : 0;
+    f.mod_page0 = WT_ARENA_PAGES;
+    f.mod_pages = WT_MODULE_PAGES;
+    f.slow = g_wwatch != 0 || g_rwatch != 0;
+    f.wt_watched = g_wt_watched;
+    f.wt_count = g_wt_count;
+    psp_mem_fast = f;
 }
 
 /* Page id of a host pointer into guest memory; UINT32_MAX = not tracked. */
@@ -119,6 +140,7 @@ static int g_wseen;
 static int g_wall;      /* EMOTIONALSENSE_WATCH_ALL=1: every write, not only a change of the value before it */
 void psp_mem_watch_write(uint32_t addr) {
     g_wwatch = addr; g_whits = 0; g_wseen = 0;
+    fast_sync();
     /* A field written every frame drowns in its own noise; let the caller ask
      * for more than the default handful. */
     const char *l = getenv("EMOTIONALSENSE_WATCH_LIMIT");
@@ -154,7 +176,7 @@ static void note_write(uint32_t addr, uint32_t width) {
 static uint32_t g_rwatch;
 static uint32_t g_rfns[16];
 static int g_rfn_n;
-void psp_mem_watch_read(uint32_t addr) { g_rwatch = addr; g_rfn_n = 0; }
+void psp_mem_watch_read(uint32_t addr) { g_rwatch = addr; g_rfn_n = 0; fast_sync(); }
 
 static void note_read(uint32_t addr, uint32_t width) {
     if (!g_rwatch || addr + width <= g_rwatch || addr > g_rwatch) return;
@@ -209,12 +231,14 @@ int psp_mem_init(void) {
     psp_mem.scratch = arena + PSP_RAM_SIZE + PSP_VRAM_SIZE;
     psp_mem_bad_access = 0;
     wt_reset();
+    fast_sync();
     return 0;
 }
 
 void psp_mem_free(void) {
     free(psp_mem.ram);                 /* RAM, VRAM and scratchpad are one block */
     psp_mem.ram = psp_mem.vram = psp_mem.scratch = NULL;
+    fast_sync();
 }
 
 /* The loaded module image, for a PRX linked outside the RAM window. */
@@ -222,9 +246,10 @@ void psp_mem_free(void) {
 int psp_mem_map_module(uint32_t base, uint32_t size) {
     free(g_module);
     g_module = (uint8_t *)calloc(1, size ? size : 1);
-    if (!g_module) { g_module_size = 0; return -1; }
+    if (!g_module) { g_module_size = 0; fast_sync(); return -1; }
     g_module_base = base;
     g_module_size = size;
+    fast_sync();
     return 0;
 }
 
@@ -269,10 +294,10 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     memcpy(&v, p, sizeof v);                         \
     return v;
 
-uint8_t  psp_read8 (uint32_t addr) { READ_BODY(uint8_t)  }
-uint16_t psp_read16(uint32_t addr) { READ_BODY(uint16_t) }
-uint32_t psp_read32(uint32_t addr) { READ_BODY(uint32_t) }
-float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
+uint8_t  psp_read8_slow (uint32_t addr) { READ_BODY(uint8_t)  }
+uint16_t psp_read16_slow(uint32_t addr) { READ_BODY(uint16_t) }
+uint32_t psp_read32_slow(uint32_t addr) { READ_BODY(uint32_t) }
+float    psp_read_f32_slow(uint32_t addr) { READ_BODY(float)  }
 
 #define WRITE_BODY(TYPE)                             \
     void *p = psp_mem_ptr(addr, (uint32_t)sizeof(TYPE)); \
@@ -281,10 +306,10 @@ float    psp_read_f32(uint32_t addr) { READ_BODY(float)  }
     wt_write((const uint8_t *)p, (uint32_t)sizeof(TYPE));        \
     memcpy(p, &val, sizeof(TYPE));
 
-void psp_write8 (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }
-void psp_write16(uint32_t addr, uint16_t val) { WRITE_BODY(uint16_t) }
-void psp_write32(uint32_t addr, uint32_t val) { WRITE_BODY(uint32_t) }
-void psp_write_f32(uint32_t addr, float  val) { WRITE_BODY(float)    }
+void psp_write8_slow (uint32_t addr, uint8_t  val) { WRITE_BODY(uint8_t)  }
+void psp_write16_slow(uint32_t addr, uint16_t val) { WRITE_BODY(uint16_t) }
+void psp_write32_slow(uint32_t addr, uint32_t val) { WRITE_BODY(uint32_t) }
+void psp_write_f32_slow(uint32_t addr, float  val) { WRITE_BODY(float)    }
 
 int psp_mem_write_block(uint32_t addr, const void *src, uint32_t len) {
     void *p = psp_mem_ptr(addr, len);

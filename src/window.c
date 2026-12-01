@@ -277,6 +277,10 @@ void psp_window_direct_state(int state) { (void)state; }
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <stdatomic.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -522,20 +526,51 @@ static int vrr_detect(const char **why) {
     return -1;
 }
 
-/* Resolves --vrr once and says why in the renderer report (the host calls it before that report is written). */
+/* Resolves --vrr once; the lines for renderer.log are kept and written by psp_window_report_modes (the host clears the report
+ * after the window starts, so a line written here would be lost). */
+static char g_vrr_lines[512];
+static char g_hfps_why[256];
 int psp_window_vrr(void) {
     static int res = -1;
     if (res >= 0) return res;
     const char *why = "";
     const int d = psp_render_vrr == 2 ? vrr_detect(&why) : psp_render_vrr;
     res = d == 1;
-    if (psp_render_vrr == 0) psp_report("vrr: off (--vrr off), the screen is treated as fixed refresh\n");
-    else if (psp_render_vrr == 1) psp_report("vrr: on (--vrr on)\n");
-    else if (d == 1) psp_report("vrr: on (auto: the screen is in variable refresh mode)\n");
-    else if (d == 0) psp_report("vrr: off (auto: the screen is in fixed refresh mode)\n");
-    else psp_report("vrr: off (auto: cannot tell, %s; --vrr on says it is)\n", why);
-    if (res) psp_report("vrr: each guest frame is shown when it is ready and not repeated (high fps on: extras at the screen's maximum rate)\n");
+    const char *l;
+    char tmp[160];
+    if (psp_render_vrr == 0) l = "vrr: off (--vrr off), the screen is treated as fixed refresh\n";
+    else if (psp_render_vrr == 1) l = "vrr: on (--vrr on)\n";
+    else if (d == 1) l = "vrr: on (auto: the screen is in variable refresh mode)\n";
+    else if (d == 0) l = "vrr: off (auto: the screen is in fixed refresh mode)\n";
+    else { snprintf(tmp, sizeof tmp, "vrr: off (auto: cannot tell, %s; --vrr on says it is)\n", why); l = tmp; }
+    snprintf(g_vrr_lines, sizeof g_vrr_lines, "%s%s", l, res ? "vrr: each guest frame is shown when it is ready and not repeated (high fps on: extras at the screen's maximum rate)\n" : "");
     return res;
+}
+
+void psp_window_report_modes(void) {
+    psp_window_vrr();
+    psp_report("%s", g_vrr_lines);
+    if (g_hfps_why[0]) psp_report("high fps: %s\n", g_hfps_why);
+}
+
+/* --high-fps auto (psp_render_high_fps < 0): on when the screen is fixed refresh and its mode is above 62 Hz. Resolved in the
+ * window thread before the window exists, because high fps needs the Vulkan window (the direct present). */
+static void hfps_resolve_auto(void) {
+    const int menus = psp_render_high_fps == -2;
+    int hz = 0;
+    const char *e = getenv("EMOTIONALSENSE_HIGH_FPS_RATE");
+    if (e && *e) hz = atoi(e);
+    SDL_DisplayMode dm;
+    if (hz <= 0 && SDL_GetCurrentDisplayMode(0, &dm) == 0) hz = dm.refresh_rate;
+    const int vrr = psp_window_vrr();
+    const char *why;
+    int on = 0;
+    if (vrr) why = "the screen is in variable refresh mode, which already follows the guest's rate";
+    else if (hz <= 62) why = "the screen's mode is 60 Hz or less, there is nothing to add";
+    else on = 1;
+    if (on) snprintf(g_hfps_why, sizeof g_hfps_why, "on (auto: fixed refresh screen at %d Hz)", hz);
+    if (!on) { snprintf(g_hfps_why, sizeof g_hfps_why, "off (auto: %s, mode %d Hz)", why, hz); psp_render_high_fps_effects = 0; }
+    psp_render_high_fps = on ? (menus ? 2 : 1) : 0;
 }
 
 static int present_direct(void) {
@@ -869,6 +904,34 @@ static void toggle_fullscreen(SDL_Window *win) {
         psp_log("window: borderless full screen %dx%d at %d Hz\n", d.w, d.h, d.refresh_rate);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* Wayland window decorations: libdecor loads every plugin it finds, and its GTK one can only start on the main thread while the
+ * window is made on this one, so it prints "Failed to load plugin 'libdecor-gtk.so'" and the cairo one takes over. Pointing
+ * LIBDECOR_PLUGIN_DIR at a folder with a link to the cairo plugin alone gives the same result without the message. Nothing is
+ * done if the variable is already set or no cairo plugin is found. */
+static void hide_libdecor_gtk(void) {
+    if (getenv("LIBDECOR_PLUGIN_DIR")) return;
+    static const char *const dirs[] = {
+        "/usr/lib/libdecor/plugins-1", "/usr/lib64/libdecor/plugins-1", "/usr/local/lib/libdecor/plugins-1",
+        "/usr/lib/x86_64-linux-gnu/libdecor/plugins-1", "/usr/lib/aarch64-linux-gnu/libdecor/plugins-1",
+        "/usr/lib/arm-linux-gnueabihf/libdecor/plugins-1", "/usr/lib/i386-linux-gnu/libdecor/plugins-1", NULL };
+    char src[300] = "";
+    for (int i = 0; dirs[i]; i++) {
+        snprintf(src, sizeof src, "%s/libdecor-cairo.so", dirs[i]);
+        if (access(src, R_OK) == 0) break;
+        src[0] = 0;
+    }
+    if (!src[0]) return;
+    char dir[300], link[340];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    snprintf(dir, sizeof dir, "%s/emotionalsense-libdecor-%u", rt && *rt ? rt : "/tmp", (unsigned)getuid());
+    mkdir(dir, 0700);
+    snprintf(link, sizeof link, "%s/libdecor-cairo.so", dir);
+    unlink(link);
+    if (symlink(src, link) == 0) setenv("LIBDECOR_PLUGIN_DIR", dir, 0);
+}
+#endif
+
 static int window_main(void *arg) {
     (void)arg;
     /* Without this Windows reports a scaled size and blurs the nearest-neighbour
@@ -902,6 +965,7 @@ static int window_main(void *arg) {
     }
     /* The direct present needs a Vulkan window (decided by the renderer's policy, before it starts);
      * if SDL cannot make one the window is an ordinary one and the SDL renderer shows the frame. */
+    if (psp_render_high_fps < 0) hfps_resolve_auto();
     int want_vk = psp_render_direct_wanted();
 #ifdef __ANDROID__
     SDL_Window *win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -1132,6 +1196,9 @@ int psp_window_start(const char *title, int scale) {
     g_scale = scale;
     atomic_store(&g_closed, 0);
     atomic_store(&g_ready, 0);
+#if defined(__linux__) && !defined(__ANDROID__)
+    hide_libdecor_gtk();    /* before the thread that starts SDL's video */
+#endif
     SDL_Thread *t = SDL_CreateThread(window_main, "psp_window", NULL);
     if (!t) return -1;
     SDL_DetachThread(t);
@@ -1223,6 +1290,7 @@ int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (v
 int psp_window_height(void) { return 0; }
 int psp_window_output_size(int *w, int *h) { *w = *h = 0; return 0; }
 int psp_window_vrr(void) { return 0; }
+void psp_window_report_modes(void) {}
 int psp_window_pad_kind(void) { return 0; }
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }

@@ -533,6 +533,87 @@ static uint64_t fnv1a_bytes(const uint8_t *p, size_t n) {
 /* Hash of every byte. A sampled hash misses a partial update of a large
  * texture (a game that rewrites a few tiles of a 512x512 surface), which
  * leaves stale blocks on screen. Four independent lanes keep it fast. */
+/* ---- texture decoding on helper threads -----------------------------------
+ *
+ * A texture in any format but linear 8888 is decoded texel by texel (psp_tex_fetch: wrap, swizzle,
+ * CLUT), which made a screen's first big textures a visible part of its loading on a phone. The rows
+ * of a big one are shared out to a few helper threads, each calling the same psp_tex_fetch, so the
+ * result is the same texel for texel; small ones stay on the caller. psp_tex_fetch only reads (the
+ * draw state, the CLUT, guest memory). EMOTIONALSENSE_TEX_THREADS=<n> sets the helpers (0 to 7,
+ * default 3; 0 = all on the caller). */
+#define TEXDEC_MIN_TEXELS 32768
+#define TEXDEC_ROWS 8                        /* rows taken at a time */
+
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t  go, done;
+    int             n;                       /* helpers started */
+    uint64_t        gen;                     /* job number */
+    const psp_draw_state *st;
+    uint32_t       *dst;
+    int             w, h;
+    int             next;                    /* next row to take (under m) */
+    int             busy;                    /* helpers still on the job */
+} g_td = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, NULL, NULL, 0, 0, 0, 0 };
+
+/* Take rows until none are left; called with g_td.m held, returns with it held. */
+static void texdec_work_locked(void) {
+    const psp_draw_state *st = g_td.st;
+    uint32_t *dst = g_td.dst;
+    const int w = g_td.w, h = g_td.h;
+    while (g_td.next < h) {
+        const int y0 = g_td.next, y1 = y0 + TEXDEC_ROWS < h ? y0 + TEXDEC_ROWS : h;
+        g_td.next = y1;
+        pthread_mutex_unlock(&g_td.m);
+        for (int y = y0; y < y1; y++)
+            for (int x = 0; x < w; x++) dst[(size_t)y * (size_t)w + (size_t)x] = psp_tex_fetch(st, x, y);
+        pthread_mutex_lock(&g_td.m);
+    }
+}
+
+static void *texdec_helper(void *arg) {
+    (void)arg;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&g_td.m);
+    for (;;) {
+        while (g_td.gen == seen) pthread_cond_wait(&g_td.go, &g_td.m);
+        seen = g_td.gen;
+        texdec_work_locked();
+        if (--g_td.busy == 0) pthread_cond_signal(&g_td.done);
+    }
+    return NULL;
+}
+
+/* Decode the w x h texture of `st` into dst (row stride w). */
+static void tex_decode(const psp_draw_state *st, uint32_t *dst, int w, int h) {
+    static int want = -1;
+    if (want < 0) {
+        const char *e = getenv("EMOTIONALSENSE_TEX_THREADS");
+        want = e && *e ? atoi(e) : 3;
+        if (want < 0) want = 0;
+        if (want > 7) want = 7;
+    }
+    if (want == 0 || (int64_t)w * h < TEXDEC_MIN_TEXELS) {
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) dst[(size_t)y * (size_t)w + (size_t)x] = psp_tex_fetch(st, x, y);
+        return;
+    }
+    pthread_mutex_lock(&g_td.m);
+    while (g_td.n < want) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, texdec_helper, NULL) != 0) break;
+        pthread_detach(t);
+        g_td.n++;
+    }
+    g_td.st = st; g_td.dst = dst; g_td.w = w; g_td.h = h; g_td.next = 0;
+    g_td.busy = g_td.n;
+    g_td.gen++;
+    pthread_cond_broadcast(&g_td.go);
+    texdec_work_locked();                       /* the caller works too */
+    while (g_td.busy > 0) pthread_cond_wait(&g_td.done, &g_td.m);
+    pthread_mutex_unlock(&g_td.m);
+}
+
 static uint64_t hash_full(const uint8_t *p, size_t n) {
     const uint64_t K = 0x9E3779B97F4A7C15ull;
     uint64_t h0 = 0x243F6A8885A308D3ull, h1 = 0x13198A2E03707344ull,
@@ -1614,11 +1695,7 @@ static int resolve_texture(const psp_draw_state *st) {
             }
         }
     } else {
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                dst[y * w + x] = psp_tex_fetch(st, x, y);
-            }
-        }
+        tex_decode(st, dst, w, h);
     }
 
     if (bga && !pack && !glyph_swap) bga_arrive(dst, slot, data_hash);

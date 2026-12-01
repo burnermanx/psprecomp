@@ -27,6 +27,7 @@
 #include "psprecomp/hle.h"
 #include "psprecomp/log.h"
 #include "psprecomp/render.h"
+#include "psprecomp/perf.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -130,11 +131,12 @@ static const char *const PRIM_NAME[8] = {
 typedef struct {
     uint32_t id;
     uint32_t list;      /* current read pointer */
-    uint32_t stall;     /* stop before this address; 0 means "no stall" */
+    uint32_t stall;     /* stop before this address; 0 means "no stall" (atomic: the game moves it while the GE runs) */
     uint32_t base;      /* GE_BASE: high bits for addresses */
     uint32_t origin;
     int      used;
     int      done;
+    int64_t  seq;       /* order of processing (the asynchronous GE runs the lowest first) */
 } ge_queue;
 
 /* PSPRECOMP_GE_CENSUS=1: every command the interpreter does not decode (and the few it only decodes to
@@ -683,7 +685,8 @@ static void run_list(ge_queue *q) {
     if (g_cen_on > 0) { uint32_t sc = psp_scene_now(); g_cen_lists[sc >= CEN_SCENES ? CEN_SCENES - 1 : sc]++; }
 
     while (budget--) {
-        if (q->stall && ((q->list ^ q->stall) & PSP_ADDR_MASK) == 0) break;   /* caught up to the CPU */
+        const uint32_t stall = __atomic_load_n(&q->stall, __ATOMIC_ACQUIRE);
+        if (stall && ((q->list ^ stall) & PSP_ADDR_MASK) == 0) break;   /* caught up to the CPU */
 
         uint32_t word = psp_read32(q->list);
         uint32_t cmd  = word >> 24;
@@ -737,8 +740,7 @@ static void run_list(ge_queue *q) {
             /* A finished list gives its slot back. Keeping it used meant the
              * ninth enqueue failed, and WTF then dropped 3,870 of 3,885
              * frames while running at full speed. */
-            q->done = 1;
-            q->used = 0;
+            q->done = 1;               /* whoever ran the list gives the slot back (ge_list_ran) */
             return;
 
         case GE_SIGNAL:
@@ -912,11 +914,101 @@ static pthread_mutex_t g_ge_m = PTHREAD_MUTEX_INITIALIZER;
 void psp_ge_lock(void)   { pthread_mutex_lock(&g_ge_m); }
 void psp_ge_unlock(void) { pthread_mutex_unlock(&g_ge_m); }
 
+/* A list that reached GE_FINISH gives its slot back. Keeping it used meant the ninth enqueue failed,
+ * and WTF then dropped 3,870 of 3,885 frames while running at full speed. */
+static void ge_list_ran(ge_queue *q) { if (q->done) q->used = 0; }
+
 /* Run the list with the GE lock held and the CPU given to the other threads. */
 static void run_list_unlocked_cpu(ge_queue *q) {
     const int tok = psp_threadman_host_work_begin();
     run_list(q);
+    ge_list_ran(q);
     psp_ge_unlock();
+    psp_threadman_host_work_end(tok);
+}
+
+/* ---- the asynchronous GE ---------------------------------------------------
+ *
+ * The PSP's GE runs beside its CPU: the game builds a display list, moves its stall address as it
+ * goes, and the GE draws up to the stall meanwhile. Here a GE thread does the same: EnQueue and
+ * UpdateStallAddr only queue or move the stall and return, and the thread runs the lists in order
+ * (the oldest unfinished list first; one stalled at its stall holds the later ones back, as on the
+ * PSP). Building the next commands and translating the previous ones then run on two cores.
+ * DrawSync, ListSync and the present (sceDisplaySetFrameBuf) wait for the GE to catch up with every
+ * command it has (psp_ge_drain), with the guest CPU given away. The queue is under g_q_m; the GE state
+ * and the renderer under the GE lock, as before. Off under EMOTIONALSENSE_CLOCK=virtual (the runs
+ * must stay deterministic) and with EMOTIONALSENSE_GE_ASYNC=0: then every call runs its list itself. */
+static pthread_mutex_t g_q_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_q_work = PTHREAD_COND_INITIALIZER;   /* the GE thread: something changed */
+static pthread_cond_t  g_q_idle = PTHREAD_COND_INITIALIZER;   /* the GE caught up */
+static int      g_async = -1;
+static int      g_q_busy;           /* the GE may have commands to run (set by the callers, cleared by the GE) */
+static int64_t  g_q_seq = (int64_t)1 << 40, g_q_head_seq = ((int64_t)1 << 40) - 1;
+
+/* The list the GE runs next (g_q_m held): the lowest seq not finished, if it has commands. */
+static ge_queue *ge_next_locked(void) {
+    ge_queue *q = NULL;
+    for (int i = 0; i < MAX_QUEUES; i++)
+        if (g_queue[i].used && !g_queue[i].done && (!q || g_queue[i].seq < q->seq)) q = &g_queue[i];
+    if (!q) return NULL;
+    const uint32_t stall = __atomic_load_n(&q->stall, __ATOMIC_ACQUIRE);
+    if (stall && ((q->list ^ stall) & PSP_ADDR_MASK) == 0) return NULL;   /* waiting for the game */
+    return q;
+}
+
+static void *ge_thread(void *arg) {
+    (void)arg;
+    psp_platform_boost_thread("ge");
+    pthread_mutex_lock(&g_q_m);
+    for (;;) {
+        ge_queue *q = ge_next_locked();
+        if (!q) {
+            g_q_busy = 0;
+            pthread_cond_broadcast(&g_q_idle);
+            while (!g_q_busy) pthread_cond_wait(&g_q_work, &g_q_m);
+            continue;
+        }
+        pthread_mutex_unlock(&g_q_m);
+        psp_ge_lock();
+        run_list(q);
+        psp_ge_unlock();
+        pthread_mutex_lock(&g_q_m);
+        ge_list_ran(q);
+        if (!q->used) pthread_cond_broadcast(&g_q_idle);   /* a slot is free */
+    }
+    return NULL;
+}
+
+static int ge_async(void) {
+    if (g_async < 0) {
+        const char *e = getenv("EMOTIONALSENSE_GE_ASYNC");
+        g_async = !psp_threadman_clock_virtual() && !(e && e[0] == '0');
+        if (g_async) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, ge_thread, NULL) == 0) pthread_detach(t);
+            else g_async = 0;
+        }
+    }
+    return g_async;
+}
+
+/* g_q_m held: tell the GE thread there may be work. */
+static void ge_kick_locked(void) {
+    g_q_busy = 1;
+    pthread_cond_signal(&g_q_work);
+}
+
+/* Wait (g_q_m held, the guest CPU given away by the caller) until the GE has caught up. */
+static void ge_wait_idle_locked(void) {
+    while (g_q_busy) pthread_cond_wait(&g_q_idle, &g_q_m);
+}
+
+void psp_ge_drain(void) {
+    if (g_async <= 0) return;
+    const int tok = psp_threadman_host_work_begin();
+    pthread_mutex_lock(&g_q_m);
+    ge_wait_idle_locked();
+    pthread_mutex_unlock(&g_q_m);
     psp_threadman_host_work_end(tok);
 }
 
@@ -926,8 +1018,41 @@ static ge_queue *find_queue(uint32_t id) {
     return NULL;
 }
 
+static void enqueue_async(int head) {
+    const uint32_t list = (psp_arg(0) & ~3u) & PSP_ADDR_MASK, stall = (psp_arg(1) & ~3u) & PSP_ADDR_MASK;
+    int tok = 0;
+    pthread_mutex_lock(&g_q_m);
+    ge_queue *q;
+    for (;;) {
+        q = NULL;
+        for (int i = 0; i < MAX_QUEUES; i++) if (!g_queue[i].used) { q = &g_queue[i]; break; }
+        if (q || !g_q_busy) break;
+        /* Every slot holds a list the GE still runs: wait for one, with the CPU given away. */
+        if (!tok) { pthread_mutex_unlock(&g_q_m); tok = psp_threadman_host_work_begin(); pthread_mutex_lock(&g_q_m); if (!tok) tok = -1; continue; }
+        pthread_cond_wait(&g_q_idle, &g_q_m);
+    }
+    uint32_t id = 0;
+    if (q) {
+        memset(q, 0, sizeof *q);
+        q->id    = g_next_id++;
+        q->list  = list;
+        q->stall = stall;
+        q->seq   = head ? g_q_head_seq-- : g_q_seq++;
+        q->used  = 1;
+        id = q->id;
+        ge_kick_locked();
+    }
+    pthread_mutex_unlock(&g_q_m);
+    if (tok > 0) psp_threadman_host_work_end(tok);
+    if (trace_frame())
+        fprintf(trace_out(), "sceGeListEnQueue list=0x%08X stall=0x%08X id=0x%08X vb=%llu (async)\n",
+                list, stall, id, (unsigned long long)psp_display_vblanks());
+    psp_ret(q ? id : SCE_KERNEL_ERROR_NO_MEMORY);
+}
+
 static void enqueue(int head) {
     /* (list, stall, cbid, arg) */
+    if (ge_async()) { enqueue_async(head); return; }
     ge_queue *q = NULL;
     psp_ge_lock();
     for (int i = 0; i < MAX_QUEUES; i++) if (!g_queue[i].used) { q = &g_queue[i]; break; }
@@ -963,6 +1088,20 @@ static void hle_ListUpdateStallAddr(void) {
         fprintf(trace_out(), "sceGeListUpdateStallAddr id=0x%08X stall=0x%08X vb=%llu\n",
                 id, stall, (unsigned long long)psp_display_vblanks());
     }
+    if (ge_async()) {
+        pthread_mutex_lock(&g_q_m);
+        ge_queue *q = find_queue(id);
+        int rc = SCE_KERNEL_ERROR_OK;
+        if (q) {
+            __atomic_store_n(&q->stall, stall, __ATOMIC_RELEASE);
+            ge_kick_locked();
+        } else if (!(id >= 0x00080000u && id < g_next_id)) {
+            rc = (int)SCE_KERNEL_ERROR_UNKNOWN_UID;
+        }
+        pthread_mutex_unlock(&g_q_m);
+        psp_ret((uint32_t)rc);
+        return;
+    }
     psp_ge_lock();
     ge_queue *q = find_queue(id);
     if (!q) {
@@ -982,6 +1121,7 @@ static void hle_ListUpdateStallAddr(void) {
 /* Lists are complete by the time they are enqueued, so every sync succeeds
  * immediately. */
 static void ge_finish(void) {
+    psp_ge_drain();
     psp_ge_lock();
     const int tok = psp_threadman_host_work_begin();
     psp_render_current()->finish();

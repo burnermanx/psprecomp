@@ -274,6 +274,8 @@ void psp_threadman_host_work_end(int token);
 /* The GE and the renderer, against the GE work that runs without the CPU (ge.c). */
 void psp_ge_lock(void);
 void psp_ge_unlock(void);
+/* Wait until the asynchronous GE has run every command it has (the guest CPU given away meanwhile). */
+void psp_ge_drain(void);
 void psp_threadman_sleep_exact(uint64_t us);  /* virtual time exact, no handover */
 void psp_threadman_set_fps_limit(int fps);
 int  psp_threadman_get_fps_limit(void);

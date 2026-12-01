@@ -350,6 +350,7 @@ static void hle_SetFrameBuf(void) {
     }
     /* Finish the frame the guest just drew and snapshot it before the new
      * buffer is published; the window reads the snapshot, not live VRAM. */
+    psp_ge_drain();                                     /* the frame is complete once the GE has caught up */
     psp_ge_lock();
     const int tok = psp_threadman_host_work_begin();   /* presenting is host work: the others run */
     psp_render_current()->present();

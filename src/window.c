@@ -492,6 +492,52 @@ static int hfps_screen_hz(void) {
     return hz < 30 || hz > 1000 ? 60 : hz;
 }
 
+/* Is the screen in variable refresh mode right now? 1 yes, 0 no, -1 cannot tell (`why` says). Linux: GNOME's mutter tells which
+ * mode of each monitor is the current one and whether it is "variable" (D-Bus, read with gdbus, no privilege); /sys/class/drm
+ * vrr_capable only says the monitor can, not that it is on, so it is not used. Other desktops, X11 and Windows: unknown (Windows
+ * has no call that says a screen is in G-Sync/FreeSync mode; DXGI only says tearing is allowed). */
+static int vrr_detect(const char **why) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    FILE *f = popen("timeout 2 gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig "
+                    "--method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null", "r");
+    if (f) {
+        static char buf[262144];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        pclose(f);
+        buf[n] = 0;
+        if (n > 0) {
+            int cur = 0;
+            for (const char *p = buf; (p = strstr(p, "'is-current': <true>")); p++) {
+                const char *b = p, *e = strchr(p, '}');
+                while (b > buf && *b != '{') b--;       /* the dict of this mode's properties */
+                if (e) for (const char *q = b; q < e; q++) if (!strncmp(q, "'variable'", 10)) cur = 1;
+            }
+            return cur;
+        }
+    }
+    *why = "no answer from the GNOME display service (not GNOME, or no gdbus)";
+#else
+    *why = "no way to tell on this platform";
+#endif
+    return -1;
+}
+
+/* Resolves --vrr once and says why in the renderer report (the host calls it before that report is written). */
+int psp_window_vrr(void) {
+    static int res = -1;
+    if (res >= 0) return res;
+    const char *why = "";
+    const int d = psp_render_vrr == 2 ? vrr_detect(&why) : psp_render_vrr;
+    res = d == 1;
+    if (psp_render_vrr == 0) psp_report("vrr: off (--vrr off), the screen is treated as fixed refresh\n");
+    else if (psp_render_vrr == 1) psp_report("vrr: on (--vrr on)\n");
+    else if (d == 1) psp_report("vrr: on (auto: the screen is in variable refresh mode)\n");
+    else if (d == 0) psp_report("vrr: off (auto: the screen is in fixed refresh mode)\n");
+    else psp_report("vrr: off (auto: cannot tell, %s; --vrr on says it is)\n", why);
+    if (res) psp_report("vrr: each guest frame is shown when it is ready and not repeated (high fps on: extras at the screen's maximum rate)\n");
+    return res;
+}
+
 static int present_direct(void) {
     uint32_t snap_seq = 0;
     /* High fps (round 42): between two guest frames the same frame is drawn again with its movers shifted
@@ -501,6 +547,7 @@ static int present_direct(void) {
     const int hf = psp_render_high_fps > 0;
     uint64_t period_us = 16667, t_due = 0, t_pub = 0;   /* t_due: when the next extra frame is due (a schedule, so wake-up overshoot does not slow the rate) */
     int hz = 60;
+    psp_window_vrr();       /* resolves --vrr and says why in the log; the pacing below is the same on a VRR screen: FIFO holds the present to the screen's maximum rate */
     if (hf) {
         hz = hfps_screen_hz();
         period_us = 1000000u / (uint64_t)hz;
@@ -1175,6 +1222,7 @@ int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (v
 
 int psp_window_height(void) { return 0; }
 int psp_window_output_size(int *w, int *h) { *w = *h = 0; return 0; }
+int psp_window_vrr(void) { return 0; }
 int psp_window_pad_kind(void) { return 0; }
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }

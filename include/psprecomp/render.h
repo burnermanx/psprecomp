@@ -166,6 +166,10 @@ extern int psp_render_high_fps;
 /* High fps effects (round 42c): 1 = the HUD's position, size and transparency animations (judgment, combo) are drawn between the guest frame
  * before and the one shown, which delays those draws by one frame; the lane stays extrapolated. 0 = off. Only with psp_render_high_fps. */
 extern int psp_render_high_fps_effects;
+/* Variable refresh rate (round 42d): 0 off, 1 on, 2 auto (detected where the platform says so). With it the screen follows the
+ * presents, so each guest frame is shown when it is ready and not repeated; with high fps the extras stay at the screen's
+ * maximum rate (FIFO holds the presenter to it). window.c resolves it and says why in the log. */
+extern int psp_render_vrr;
 typedef struct { float vy, line_y; } psp_hfps_motion;
 typedef int (*psp_hfps_motion_fn)(psp_hfps_motion *out);
 void psp_render_set_hfps_motion(psp_hfps_motion_fn fn);

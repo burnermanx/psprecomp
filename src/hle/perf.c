@@ -25,6 +25,7 @@ static uint64_t g_frames, g_frame_dt_sum, g_frame_dt_max, g_frame_last_us;
 static uint64_t g_cb_gap_max, g_hold_max;
 static uint32_t g_pgap[48];     /* intervals between two presents (the present call's return), 1 ms buckets, last = more */
 static uint64_t g_pgap_last;
+static uint32_t g_sgap[64];     /* intervals between two presents as the screen showed them (VK_KHR_present_wait), 0.5 ms buckets */
 static FILE *g_file;
 static pthread_t g_thr;
 static volatile int g_stop, g_started;
@@ -38,6 +39,11 @@ void psp_perf_present_done(uint64_t now_us) {
     if (!last) return;
     uint64_t b = (now_us - last) / 1000u;
     __atomic_fetch_add(&g_pgap[b > 47 ? 47 : b], 1, __ATOMIC_RELAXED);
+}
+
+void psp_perf_shown_gap(uint64_t us) {
+    uint64_t b = us / 500u;
+    __atomic_fetch_add(&g_sgap[b > 63 ? 63 : b], 1, __ATOMIC_RELAXED);
 }
 
 void psp_perf_add(int which, uint64_t n) {
@@ -159,6 +165,16 @@ static void report(int n, uint64_t dt_us) {
         }
         snprintf(h + o, sizeof h - o, "\n");
         emit_line(h);
+    }
+    {   /* the same as the screen showed it, when EMOTIONALSENSE_PRESENT_WAIT=1: "ms:count", 0.5 ms buckets */
+        char h[900]; size_t o = (size_t)snprintf(h, sizeof h, "perf-shown[%d]:", n);
+        int any = 0;
+        for (int i = 0; i < 64 && o + 16 < sizeof h; i++) {
+            uint32_t c = __atomic_exchange_n(&g_sgap[i], 0, __ATOMIC_RELAXED);
+            if (c) { o += (size_t)snprintf(h + o, sizeof h - o, " %.1f:%u", i * 0.5, c); any = 1; }
+        }
+        snprintf(h + o, sizeof h - o, "\n");
+        if (any) emit_line(h);
     }
     memcpy(snap, cur, sizeof snap);
     fr_snap = fr; sw_snap = sw; ab_snap = ab; au_snap = au;

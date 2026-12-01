@@ -294,7 +294,6 @@ static int             g_dp_fifo;          /* the swapchain is FIFO: the present
 static uint64_t        g_xj_serial;
 static uint64_t        g_xj_pub_id;        /* the presentable journal's id (0: none), the pin test */
 static int             g_xj_ready;         /* the presentable journal has movers or effects (read by the presenter) */
-static int             g_xj_fx_ready;      /* ... and effects: the real frame is drawn from the journal too (delayed one frame) */
 static int             g_xj_generic;       /* psp_render_high_fps == 2 */
 static pthread_mutex_t g_xj_m = PTHREAD_MUTEX_INITIALIZER;   /* the journals and the base images: publish against presenter */
 static psp_hfps_motion_fn g_xj_motion_fn;
@@ -2296,7 +2295,8 @@ VkPhysicalDeviceProperties chosen_props;
     }
     /* The direct present wants a graphics family that can present to the window's surface (a
      * throw-away surface answers that); and the device must have VK_KHR_swapchain. */
-    const char *dev_exts[1] = { "VK_KHR_swapchain" };
+    const char *dev_exts[3] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    int want_pw = 0;
     uint32_t dev_next = 0;
     if (g_direct_req) {
         uint64_t ts = 0;
@@ -2319,7 +2319,14 @@ VkPhysicalDeviceProperties chosen_props;
             VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne, sizeof *ep);
             if (ep) {
                 vkEnumerateDeviceExtensionProperties(g_phys, NULL, &ne, ep);
-                for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, "VK_KHR_swapchain")) has_sc = 1;
+                int pid = 0, pwt = 0;
+                for (uint32_t i = 0; i < ne; i++) {
+                    if (!strcmp(ep[i].extensionName, "VK_KHR_swapchain")) has_sc = 1;
+                    if (!strcmp(ep[i].extensionName, "VK_KHR_present_id")) pid = 1;
+                    if (!strcmp(ep[i].extensionName, "VK_KHR_present_wait")) pwt = 1;
+                }
+                const char *pe = getenv("EMOTIONALSENSE_PRESENT_WAIT");     /* diagnostic: times the screen's own presentations */
+                want_pw = pe && *pe == '1' && pid && pwt;
                 free(ep);
             }
         }
@@ -2360,10 +2367,14 @@ VkPhysicalDeviceProperties chosen_props;
         .ppEnabledExtensionNames = dev_exts,
         .pEnabledFeatures = &req_feats
     };
+    VkPhysicalDevicePresentWaitFeaturesKHR pwf = { .sType = (VkStructureType)VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .presentWait = VK_TRUE };
+    VkPhysicalDevicePresentIdFeaturesKHR pif = { .sType = (VkStructureType)VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = &pwf, .presentId = VK_TRUE };
+    if (want_pw && g_direct_ok) { dci.enabledExtensionCount = 3; dci.pNext = &pif; }
     g_step = "vkCreateDevice";
     {
         int r = vkCreateDevice(g_phys, &dci, NULL, &g_dev);
         psp_report("vulkan: vkCreateDevice -> %s (%d), queue family %u\n", vk_res_name(r), r, g_qfam);
+        if (r == VK_SUCCESS && want_pw && g_direct_ok) g_pw_ok = 1;
         if (r != VK_SUCCESS) {
             g_vk_failed = 1;
             return -1;

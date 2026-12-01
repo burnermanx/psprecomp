@@ -101,6 +101,28 @@ static int              g_dp_need_new;        /* present said OUT_OF_DATE */
 static uint32_t         g_dp_frame;
 static int              g_dp_mode;            /* VK_PRESENT_MODE_* in use */
 static int              g_dp_shot_ok;         /* the swapchain was made with TRANSFER_SRC */
+static int              g_pw_ok;              /* VK_KHR_present_wait is on (EMOTIONALSENSE_PRESENT_WAIT=1): every present carries an id */
+static uint64_t         g_pw_sent;            /* the last present id given */
+static int              g_pw_started;
+
+static uint64_t dp_us(void);
+
+/* Diagnostic: waits for each present id in turn and records the time between two screen presentations (perf-shown). */
+static void *dp_pw_thread(void *arg) {
+    (void)arg;
+    PFN_vkWaitForPresentKHR wait = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(g_dev, "vkWaitForPresentKHR");
+    uint64_t id = 1, last = 0;
+    int stuck = 0;
+    while (wait) {
+        const VkSwapchainKHR sc = g_dp_sc;
+        if (!sc || id > __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE)) { struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); continue; }
+        const int r = wait(g_dev, sc, id, 100000000ull);
+        if (r == VK_SUCCESS) { const uint64_t t = dp_us(); if (last) psp_perf_shown_gap(t - last); last = t; id++; stuck = 0; }
+        else if (r == 2 /* VK_TIMEOUT */ && ++stuck < 5) continue;
+        else { id = __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE) + 1; last = 0; stuck = 0; }   /* a new swapchain, or a present that never came */
+    }
+    return NULL;
+}
 
 static uint64_t dp_us(void) {
     struct timespec ts;
@@ -345,7 +367,6 @@ static void xj_publish(uint64_t vb) {
     }
     __atomic_store_n(&g_xj_pub_id, r->id, __ATOMIC_RELEASE);
     __atomic_store_n(&g_xj_ready, (r->nmov > 0 || r->nfx > 0) && !r->overflow, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_xj_fx_ready, r->nfx > 0 && !r->overflow, __ATOMIC_RELEASE);
     g_xj_pubs++;
     g_xj_r ^= 1;
     xj_t *n = &g_xj[g_xj_r];
@@ -583,6 +604,10 @@ static int dp_swapchain(void) {
     if (vkGetSwapchainImagesKHR(g_dev, g_dp_sc, &g_dp_nimg, g_dp_img) != VK_SUCCESS && g_dp_nimg == 0) {
         dp_free_swapchain(0);
         return -1;
+    }
+    if (g_pw_ok && !g_pw_started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, dp_pw_thread, NULL) == 0) { pthread_detach(th); g_pw_started = 1; psp_report("vulkan: present_wait on: perf-shown lines give the screen's own intervals\n"); }
     }
     if (dp_make_pipeline() != 0) { dp_free_swapchain(0); return -1; }
     for (uint32_t i = 0; i < g_dp_nimg; i++) {
@@ -1255,13 +1280,17 @@ static int dp_present_locked(int refit, float phi) {
     VkPresentInfoKHR pi = { .sType = (VkStructureType)VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                             .pWaitSemaphores = &g_dp_rend[idx], .swapchainCount = 1, .pSwapchains = &g_dp_sc,
                             .pImageIndices = &idx };
+    uint64_t pw_id = 0;
+    VkPresentIdKHR pid = { .sType = (VkStructureType)VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &pw_id };
     pthread_mutex_lock(&g_q_lock);
+    if (g_pw_ok) { pw_id = g_pw_sent + 1; pi.pNext = &pid; }
     if (both_slot >= 0) both_rawvb[both_slot] = g_front_vb;      /* the guest frame the raw copy holds: the newest at the submit */
     vkQueueSubmit(g_queue, 1, &sub, g_dp_fence[f]);
     if (xj_locked) pthread_mutex_unlock(&g_xj_m);     /* the publish may go on: the replay is queued before its copies */
     w0 = dp_us();
     r = vkQueuePresentKHR(g_queue, &pi);
     t_present_done = dp_us();
+    if (g_pw_ok && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) __atomic_store_n(&g_pw_sent, pw_id, __ATOMIC_RELEASE);
     waited += t_present_done - w0;
     pthread_mutex_unlock(&g_q_lock);
     g_dp_frame++;

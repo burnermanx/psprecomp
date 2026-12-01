@@ -33,6 +33,16 @@ VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkSwapchainKHR)
 #define VK_PIPELINE_STAGE_ALL_COMMANDS_BIT 0x00010000U
 #define VK_ACCESS_MEMORY_READ_BIT          0x00008000U
 
+/* VK_KHR_present_id / VK_KHR_present_wait (a diagnostic: EMOTIONALSENSE_PRESENT_WAIT=1 times when the screen showed each present) */
+#define VK_STRUCTURE_TYPE_PRESENT_ID_KHR                       1000294000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR   1000294001
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR 1000248000
+typedef struct VkPresentIdKHR { VkStructureType sType; const void *pNext; uint32_t swapchainCount; const uint64_t *pPresentIds; } VkPresentIdKHR;
+typedef struct VkPhysicalDevicePresentIdFeaturesKHR { VkStructureType sType; void *pNext; VkBool32 presentId; } VkPhysicalDevicePresentIdFeaturesKHR;
+typedef struct VkPhysicalDevicePresentWaitFeaturesKHR { VkStructureType sType; void *pNext; VkBool32 presentWait; } VkPhysicalDevicePresentWaitFeaturesKHR;
+typedef VkResult (VKAPI_PTR *PFN_vkWaitForPresentKHR)(VkDevice, VkSwapchainKHR, uint64_t, uint64_t);
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice, const char*);
+
 typedef struct VkSemaphoreCreateInfo {
     VkStructureType sType;
     const void*     pNext;

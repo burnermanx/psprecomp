@@ -350,14 +350,20 @@ static void hle_SetFrameBuf(void) {
     }
     /* Finish the frame the guest just drew and snapshot it before the new
      * buffer is published; the window reads the snapshot, not live VRAM. */
+    psp_ge_lock();
+    const int tok = psp_threadman_host_work_begin();   /* presenting is host work: the others run */
     psp_render_current()->present();
     if (g_fb_addr) snap_capture();
+    psp_ge_unlock();
+    psp_threadman_host_work_end(tok);
     if (trace_fps_on()) {
         g_tf_flips++;
         tf_ra_add(g_tf_flip, psp_cpu.r[PSP_REG_RA]);
         if (psp_arg(0) != g_tf_last_fb) { g_tf_chg++; g_tf_last_fb = psp_arg(0); }
     }
+    psp_ge_lock();
     shot_if_wanted();
+    psp_ge_unlock();
     g_fb_addr   = psp_arg(0);
     g_fb_width  = psp_arg(1);
     g_fb_format = psp_arg(2);

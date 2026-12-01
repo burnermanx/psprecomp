@@ -267,6 +267,13 @@ void psp_threadman_yield(void);
 void psp_threadman_delay(uint64_t us);
 void psp_threadman_frame_wait(void);
 void psp_threadman_sleep_real(uint64_t us);   /* real host time, CPU handed over */
+/* Long host work inside a firmware call that touches no guest registers (the GE): the other guest
+ * threads run meanwhile. begin returns a token for end (0: the CPU was kept). See threadman.c. */
+int  psp_threadman_host_work_begin(void);
+void psp_threadman_host_work_end(int token);
+/* The GE and the renderer, against the GE work that runs without the CPU (ge.c). */
+void psp_ge_lock(void);
+void psp_ge_unlock(void);
 void psp_threadman_sleep_exact(uint64_t us);  /* virtual time exact, no handover */
 void psp_threadman_set_fps_limit(int fps);
 int  psp_threadman_get_fps_limit(void);

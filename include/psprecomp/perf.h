@@ -62,6 +62,8 @@ void psp_perf_hold(uint64_t us);        /* the baton was held this long without 
 void psp_hle_perf_note(int kind);       /* kind: 0 = switch/park, 1 = timeout */
 void psp_hle_perf_top(char *out, size_t cap, int delta, int n);
 const char *psp_hle_perf_cur(uint64_t *us);   /* the current thread's firmware call, time spent in it */
+void psp_hle_perf_took_cpu(void);              /* the calling thread took the CPU (baton) */
+const char *psp_hle_perf_longest(uint64_t *us); /* its longest firmware call since, that kept the CPU */
 void psp_threadman_perf_threads(char *out, size_t cap, int n);   /* guest threads that parked most since the last call */
 
 /* One line to the performance log when it is on, else to the diagnostic log. */

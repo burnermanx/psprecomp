@@ -437,6 +437,7 @@ static int waiter_prio(const psp_thread *t) {
 static void baton_owner_set_locked(void) {
     g_baton_owner = g_tls_me;
     if (g_track_hold) g_owner_since_us = host_deadline_us();
+    if (psp_perf_on) psp_hle_perf_took_cpu();
 }
 
 /* g_baton_m held. The baton is free: tell the one thread that will take it,
@@ -680,14 +681,15 @@ static void hold_note_locked(uint64_t us) {
         const psp_thread *w = &g_thread[i];
         if (w->used && w != o && (w->wants_cpu || w->cpu_pending) && waiter_prio(w) < best) best = waiter_prio(w);
     }
-    uint64_t in_call = 0;
+    uint64_t in_call = 0, long_us = 0;
     const char *call = psp_hle_perf_cur(&in_call);
+    const char *longest = psp_hle_perf_longest(&long_us);
     char wb[16];
     if (best == 0x7fffffff) snprintf(wb, sizeof wb, "none"); else snprintf(wb, sizeof wb, "0x%x", (unsigned)best);
-    psp_perf_note("hold: %.1f ms by %s prio 0x%x vb %llu, let go in %s after %.1f ms in it, best waiter %s, preempt skips %llu (intr %llu cb %llu call %llu)\n",
+    psp_perf_note("hold: %.1f ms by %s prio 0x%x vb %llu, let go in %s after %.1f ms in it, longest call %s %.1f ms, best waiter %s, preempt skips %llu (intr %llu cb %llu call %llu)\n",
                   (double)us / 1000.0, o ? (o == &g_thread[MAX_THREADS - 1] ? "boot(host)" : o->name) : "?",
                   o ? (unsigned)o->priority : 0u, (unsigned long long)psp_display_vblanks(), call,
-                  (double)in_call / 1000.0, wb, (unsigned long long)g_preempt_skips,
+                  (double)in_call / 1000.0, longest, (double)long_us / 1000.0, wb, (unsigned long long)g_preempt_skips,
                   (unsigned long long)g_skip_intr, (unsigned long long)g_skip_cb, (unsigned long long)g_skip_call);
 }
 
@@ -736,6 +738,52 @@ void psp_preempt_point(void) {
     if (psp_perf_on) psp_perf_count(PSP_PERF_PREEMPT);
 }
 
+/* ---- long host work without the CPU -------------------------------------
+ *
+ * A firmware call that does long host work which touches no guest thread
+ * state -- the GE running a display list, the renderer presenting -- lets the
+ * other guest threads run meanwhile, as the PSP's GE runs beside its CPU: on a
+ * phone a title screen's lists took 50-60 ms, and with the CPU held the sound
+ * threads starved and the music broke up. The caller stays inside its call
+ * until the work is done and then takes the CPU back like any waiting thread.
+ * The work must not read or write psp_cpu (another thread's registers are
+ * there meanwhile) and must hold its own lock against the other callers (the
+ * GE lock). Kept (returns 0) where a preemption would be: inside an interrupt
+ * handler, a callback or a nested host call, on the boot thread, and under
+ * EMOTIONALSENSE_CLOCK=virtual. EMOTIONALSENSE_GE_UNLOCKED=0 turns it off. */
+int psp_threadman_host_work_begin(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("EMOTIONALSENSE_GE_UNLOCKED");
+        on = !g_clock_virtual && !(e && e[0] == '0');
+    }
+    psp_thread *t = g_tls_me;
+    if (!on || !t || g_tls_depth <= 0 || t == &g_thread[MAX_THREADS - 1]) return 0;
+    if (g_tls_intr_depth > 0 || g_cb_delivering || psp_intr_delivering() || psp_host_call_depth() > 1) return 0;
+    const int depth = g_tls_depth;
+    host_mutex_lock(&g_baton_m);
+    t->ctx = psp_cpu;                   /* the context switch, as in a park */
+    g_current = NULL;
+    baton_free_locked();
+    g_tls_depth = 0;
+    host_mutex_unlock(&g_baton_m);
+    return depth;
+}
+
+void psp_threadman_host_work_end(int token) {
+    if (token <= 0) return;
+    psp_thread *t = g_tls_me;
+    host_mutex_lock(&g_baton_m);
+    baton_wait_free_locked();
+    g_baton_owned = 1;
+    baton_owner_set_locked();
+    g_switches++;
+    host_mutex_unlock(&g_baton_m);
+    g_tls_depth = token;
+    psp_cpu = t->ctx;
+    g_current = t;
+}
+
 static int park_us(uint64_t timeout_us) {
     /* Virtual mode must not wait on the host clock: a real 400 us per park is
      * what made two runs differ by a frame. */
@@ -746,6 +794,8 @@ static int park_us(uint64_t timeout_us) {
 
 #else
 void psp_preempt_point(void) { psp_preempt_req = 0; }
+int psp_threadman_host_work_begin(void) { return 0; }
+void psp_threadman_host_work_end(int token) { (void)token; }
 /* Inline mode has no host threads and never waits in real time. */
 static int park_us(uint64_t timeout_us) {
     g_vtime_us += timeout_us;

@@ -29,6 +29,10 @@ static uint64_t      g_calls[HLE_MAX];      /* per registered entry */
  * park (a CPU handover) can be charged to it. Slot HLE_MAX is "no call". */
 static __thread int  g_perf_cur = HLE_MAX;
 static __thread uint64_t g_perf_cur_since;   /* when the thread entered g_perf_cur (perf log on) */
+/* Perf log, per host thread: the longest firmware call since it last took the CPU, among the calls that
+ * kept the CPU throughout (a call that parked is a wait, not work). g_perf_take counts the takes. */
+static __thread uint64_t g_perf_take, g_perf_long_us;
+static __thread int      g_perf_long = HLE_MAX;
 static uint64_t      g_perf_sw[HLE_MAX + 1], g_perf_to[HLE_MAX + 1];
 static uint64_t      g_perf_snap[HLE_MAX + 1], g_perf_snap_to[HLE_MAX + 1];
 
@@ -43,6 +47,20 @@ const char *psp_hle_perf_cur(uint64_t *us) {
     if (g_perf_cur == HLE_MAX) { *us = 0; return "-"; }
     *us = g_perf_cur_since ? host_clock_us() - g_perf_cur_since : 0;
     return g_entry[g_perf_cur].name ? g_entry[g_perf_cur].name : "?";
+}
+
+/* The calling thread has just taken the CPU: start its longest-call record again. */
+void psp_hle_perf_took_cpu(void) {
+    g_perf_take++;
+    g_perf_long_us = 0;
+    g_perf_long = HLE_MAX;
+}
+
+/* The longest firmware call since this thread took the CPU ("-" for none), its length in *us. */
+const char *psp_hle_perf_longest(uint64_t *us) {
+    *us = g_perf_long_us;
+    if (g_perf_long == HLE_MAX) return "-";
+    return g_entry[g_perf_long].name ? g_entry[g_perf_long].name : "?";
 }
 
 /* "name=switches/timeouts ..." for the n calls with most switches (since the last
@@ -237,9 +255,14 @@ void psp_hle_call(uint32_t nid) {
                         psp_cpu.r[PSP_REG_RA], (unsigned long long)trace_now_us());
             int perf_prev = g_perf_cur;
             uint64_t perf_prev_since = g_perf_cur_since;
+            const uint64_t take0 = g_perf_take;
             g_perf_cur = i;
             if (psp_perf_on) g_perf_cur_since = host_clock_us();
             g_fn[i]();
+            if (psp_perf_on && g_perf_take == take0 && g_perf_cur_since) {
+                const uint64_t d = host_clock_us() - g_perf_cur_since;
+                if (d > g_perf_long_us) { g_perf_long_us = d; g_perf_long = i; }
+            }
             g_perf_cur = perf_prev;
             g_perf_cur_since = perf_prev_since;
             if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name);

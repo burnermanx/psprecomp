@@ -29,6 +29,7 @@
 #include "psprecomp/render.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -905,6 +906,20 @@ static void run_list(ge_queue *q) {
 
 /* ---- the calls ----------------------------------------------------------- */
 
+/* The GE state, the queues and the renderer. A list runs without the CPU (psp_threadman_host_work_begin),
+ * so another guest thread may call in meanwhile; it waits here. Never held while waiting for the CPU. */
+static pthread_mutex_t g_ge_m = PTHREAD_MUTEX_INITIALIZER;
+void psp_ge_lock(void)   { pthread_mutex_lock(&g_ge_m); }
+void psp_ge_unlock(void) { pthread_mutex_unlock(&g_ge_m); }
+
+/* Run the list with the GE lock held and the CPU given to the other threads. */
+static void run_list_unlocked_cpu(ge_queue *q) {
+    const int tok = psp_threadman_host_work_begin();
+    run_list(q);
+    psp_ge_unlock();
+    psp_threadman_host_work_end(tok);
+}
+
 static ge_queue *find_queue(uint32_t id) {
     for (int i = 0; i < MAX_QUEUES; i++)
         if (g_queue[i].used && g_queue[i].id == id) return &g_queue[i];
@@ -914,8 +929,9 @@ static ge_queue *find_queue(uint32_t id) {
 static void enqueue(int head) {
     /* (list, stall, cbid, arg) */
     ge_queue *q = NULL;
+    psp_ge_lock();
     for (int i = 0; i < MAX_QUEUES; i++) if (!g_queue[i].used) { q = &g_queue[i]; break; }
-    if (!q) { psp_ret(SCE_KERNEL_ERROR_NO_MEMORY); return; }
+    if (!q) { psp_ge_unlock(); psp_ret(SCE_KERNEL_ERROR_NO_MEMORY); return; }
 
     memset(q, 0, sizeof *q);
     q->id    = g_next_id++;
@@ -932,8 +948,9 @@ static void enqueue(int head) {
      * returning, which is indistinguishable from the game's point of view
      * because every way it can observe progress -- ListSync, DrawSync -- then
      * reports completion. */
-    run_list(q);
-    psp_ret(q->id);
+    const uint32_t id = q->id;
+    run_list_unlocked_cpu(q);           /* releases the GE lock */
+    psp_ret(id);
 }
 
 static void hle_ListEnQueue(void)     { enqueue(0); }
@@ -946,23 +963,33 @@ static void hle_ListUpdateStallAddr(void) {
         fprintf(trace_out(), "sceGeListUpdateStallAddr id=0x%08X stall=0x%08X vb=%llu\n",
                 id, stall, (unsigned long long)psp_display_vblanks());
     }
+    psp_ge_lock();
     ge_queue *q = find_queue(id);
     if (!q) {
         /* A list that already finished has released its slot; moving its
          * stall is harmless. An id never issued is an error. */
-        psp_ret(id >= 0x00080000u && id < g_next_id ? SCE_KERNEL_ERROR_OK
-                                                    : SCE_KERNEL_ERROR_UNKNOWN_UID);
+        const int known = id >= 0x00080000u && id < g_next_id;
+        psp_ge_unlock();
+        psp_ret(known ? SCE_KERNEL_ERROR_OK : SCE_KERNEL_ERROR_UNKNOWN_UID);
         return;
     }
     q->stall = stall;
-    if (!q->done) run_list(q);          /* the new stall released more commands */
+    if (!q->done) run_list_unlocked_cpu(q);   /* the new stall released more commands; releases the lock */
+    else psp_ge_unlock();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
 /* Lists are complete by the time they are enqueued, so every sync succeeds
  * immediately. */
-static void hle_ListSync(void) { psp_render_current()->finish(); psp_ret(SCE_KERNEL_ERROR_OK); }
-static void hle_DrawSync(void) { psp_render_current()->finish(); psp_ret(SCE_KERNEL_ERROR_OK); }
+static void ge_finish(void) {
+    psp_ge_lock();
+    const int tok = psp_threadman_host_work_begin();
+    psp_render_current()->finish();
+    psp_ge_unlock();
+    psp_threadman_host_work_end(tok);
+}
+static void hle_ListSync(void) { ge_finish(); psp_ret(SCE_KERNEL_ERROR_OK); }
+static void hle_DrawSync(void) { ge_finish(); psp_ret(SCE_KERNEL_ERROR_OK); }
 
 static void hle_Break(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
 static void hle_Continue(void) { psp_ret(SCE_KERNEL_ERROR_OK); }

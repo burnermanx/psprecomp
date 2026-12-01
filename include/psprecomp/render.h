@@ -166,6 +166,7 @@ void psp_render_set_hfps_motion(psp_hfps_motion_fn fn);
 /* The presenter's side: the screen rate it paces extras at (0 = unknown, then the frame's own rate), and
  * the phase of the extra frame to show now, 0..1 vblanks after the frame; psp_render_direct_present's
  * `extra` argument carries it (negative = the real frame). */
+void psp_render_hfps_rate(int hz);      /* the presenter's screen rate: the journal and its copies are kept only above 62 Hz, a 60 Hz screen pays nothing */
 int psp_render_hfps_ready(void);        /* the frame being shown has movers: extras are worth showing */
 
 /* The window picture size, set by the SDL window (0 = unknown): the copy path reduces the supersampled frame only down to it. */

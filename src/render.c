@@ -525,6 +525,7 @@ int psp_render_direct_live(void) { return 0; }
 int psp_render_direct_present(int refit) { (void)refit; return -1; }
 int psp_render_direct_present_extra(float phi) { (void)phi; return -1; }
 int psp_render_hfps_ready(void) { return 0; }
+void psp_render_hfps_rate(int hz) { (void)hz; }
 void psp_render_set_hfps_motion(psp_hfps_motion_fn fn) { (void)fn; }
 void psp_render_direct_suspend(void) {}
 #endif

@@ -613,7 +613,9 @@ static void dp_publish_front(void) {
         g_pub_ts_used = 0;
     }
     vkResetFences(g_dev, 1, &g_pub_fence);
-    if (g_xj_on) pthread_mutex_lock(&g_xj_m);      /* the presenter's extra frame uses the images this changes */
+    const int xa = g_xj_on && __atomic_load_n(&g_xj_wanted, __ATOMIC_RELAXED);   /* the journal is kept for this frame */
+    if (xa) pthread_mutex_lock(&g_xj_m);           /* the presenter's extra frame uses the images this changes */
+    else if (g_xj_on) { g_xj_pubs = 0; __atomic_store_n(&g_xj_ready, 0, __ATOMIC_RELEASE); }
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkResetCommandBuffer(g_pub_cmd, 0);
@@ -626,7 +628,7 @@ static void dp_publish_front(void) {
     dp_barrier(g_pub_cmd, g_color_img, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    if (g_xj_on && g_xj_pubs > 0) {     /* the frame this one started from: what the front image holds, and the depth then */
+    if (xa && g_xj_pubs > 0) {          /* the frame this one started from: what the front image holds, and the depth then */
         xf_copy(g_pub_cmd, g_front_img, g_base_img, VK_IMAGE_ASPECT_COLOR_BIT);
         xf_copy(g_pub_cmd, g_dsnap_img, g_dbase_img, VK_IMAGE_ASPECT_DEPTH_BIT);
     }
@@ -645,7 +647,7 @@ static void dp_publish_front(void) {
     dp_barrier(g_pub_cmd, g_color_img, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    if (g_xj_on) {                      /* the depth at this publish, for the next frame's base */
+    if (xa) {                           /* the depth at this publish, for the next frame's base */
         dp_barrier_a(g_pub_cmd, g_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -661,7 +663,7 @@ static void dp_publish_front(void) {
     qsubmit(&si, g_pub_fence);
     g_front_valid = 1;
     g_front_vb = psp_display_vblanks();
-    if (g_xj_on) { xj_publish(g_front_vb); pthread_mutex_unlock(&g_xj_m); }
+    if (xa) { xj_publish(g_front_vb); pthread_mutex_unlock(&g_xj_m); }
 }
 
 /* ---- the presenter -------------------------------------------------------- */
@@ -1215,6 +1217,7 @@ int psp_render_direct_present_extra(float phi) {
 }
 
 int psp_render_hfps_ready(void) { return g_xj_on && __atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE); }
+void psp_render_hfps_rate(int hz) { __atomic_store_n(&g_xj_wanted, hz > 62, __ATOMIC_RELAXED); }
 
 /* The Android activity went to the background: its window is about to disappear, and the surface
  * with it. Give both up; the next presentation makes new ones. */

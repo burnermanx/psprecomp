@@ -476,6 +476,18 @@ static char g_vk_err[256];
 
 /* Owns the SDL renderer: copies the guest's newest frame to the screen. It
  * blocks in SDL_RenderPresent (vsync) without holding up anything else. */
+/* The screen rate high fps paces at: EMOTIONALSENSE_HIGH_FPS_RATE, else the window's display mode, else 60. */
+static int hfps_screen_hz(void) {
+    int hz = 0;
+    const char *e = getenv("EMOTIONALSENSE_HIGH_FPS_RATE");
+    if (e && *e) hz = atoi(e);
+    if (hz <= 0 && g_win) {
+        SDL_DisplayMode dm;
+        if (SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(g_win), &dm) == 0) hz = dm.refresh_rate;
+    }
+    return hz < 30 || hz > 1000 ? 60 : hz;
+}
+
 static int present_direct(void) {
     uint32_t snap_seq = 0;
     /* High fps (round 42): between two guest frames the same frame is drawn again with its movers shifted
@@ -483,18 +495,13 @@ static int present_direct(void) {
      * the present call, and for MAILBOX/IMMEDIATE and as a bound the period below, from the display mode
      * (EMOTIONALSENSE_HIGH_FPS_RATE=<hz> overrides it, for measuring). The guest is never waited for. */
     const int hf = psp_render_high_fps > 0;
-    uint64_t period_us = 16667, t_last = 0, t_pub = 0;
+    uint64_t period_us = 16667, t_due = 0, t_pub = 0;   /* t_due: when the next extra frame is due (a schedule, so wake-up overshoot does not slow the rate) */
+    int hz = 60;
     if (hf) {
-        int hz = 0;
-        const char *e = getenv("EMOTIONALSENSE_HIGH_FPS_RATE");
-        if (e && *e) hz = atoi(e);
-        if (hz <= 0 && g_win) {
-            SDL_DisplayMode dm;
-            if (SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(g_win), &dm) == 0) hz = dm.refresh_rate;
-        }
-        if (hz < 30 || hz > 1000) hz = 60;
+        hz = hfps_screen_hz();
         period_us = 1000000u / (uint64_t)hz;
-        psp_log("window: high fps, extra frames paced at %d Hz\n", hz);
+        psp_render_hfps_rate(hz);
+        psp_log("window: high fps, screen %d Hz%s\n", hz, hz > 62 ? ", extra frames paced at it" : ": no extra frames (60 Hz screen)");
     }
     while (!atomic_load(&g_closed)) {
 #ifdef __ANDROID__
@@ -509,6 +516,10 @@ static int present_direct(void) {
         const uint32_t cur = psp_display_seq();
         const int fresh = cur != snap_seq;
         const int refit = atomic_exchange(&g_refit, 0);
+        if (hf && refit) {                    /* the window may have moved to another screen */
+            const int nh = hfps_screen_hz();
+            if (nh != hz) { hz = nh; period_us = 1000000u / (uint64_t)hz; psp_render_hfps_rate(hz); psp_log("window: high fps, screen now %d Hz\n", hz); }
+        }
         if (atomic_exchange(&g_dirty, 0) || fresh || refit) {
             snap_seq = cur;
             if (psp_render_direct_present(refit) < 0) {
@@ -518,18 +529,31 @@ static int present_direct(void) {
                 SDL_Delay(20);
                 continue;
             }
-            if (hf) { t_last = psp_host_mono_us(); if (fresh) t_pub = psp_display_snap_us(); }
+            if (hf) {
+                /* a real frame takes the next refresh slot, the extras follow on the same grid (a MAILBOX screen
+                 * shows no more than its rate) */
+                const uint64_t now = psp_host_mono_us();
+                t_due = (t_due > now ? t_due : now) + period_us;
+                if (fresh) t_pub = psp_display_snap_us();
+            }
             continue;
         }
         if (hf && psp_render_hfps_ready()) {
             uint64_t now = psp_host_mono_us();
-            if (t_last && now + 300 < t_last + period_us) {
-                psp_display_wait_snapshot_us(snap_seq, t_last + period_us - 300 - now);
+            if (now + 300 < t_due) {
+                psp_display_wait_snapshot_us(snap_seq, t_due - 300 - now);
                 continue;
             }
             const float phi = t_pub ? (float)(now - t_pub) / 16683.0f : 0.f;
+            if (phi > 1.0f) {                    /* the next real frame is late: the screen already shows where it will be */
+                t_due = now;
+                psp_display_wait_snapshot_us(snap_seq, period_us);
+                continue;
+            }
             const int rc = psp_render_direct_present_extra(phi);
-            t_last = psp_host_mono_us();
+            t_due += period_us;
+            now = psp_host_mono_us();
+            if (now > t_due + period_us) t_due = now;      /* far behind (a stall): do not burst to catch up */
             if (rc == 0) continue;
         }
         psp_display_wait_snapshot(snap_seq, 100);

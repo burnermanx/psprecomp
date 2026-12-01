@@ -268,6 +268,7 @@ typedef struct {
 static xj_t            g_xj[2];
 static int             g_xj_r;             /* the journal being recorded; the other is the presentable one */
 static int             g_xj_on;            /* high fps is live (direct present, resources made) */
+static int             g_xj_wanted;        /* ... and the screen is faster than 60 Hz (psp_render_hfps_rate): only then is a journal kept */
 static uint64_t        g_xj_serial;
 static uint64_t        g_xj_pub_id;        /* the presentable journal's id (0: none), the pin test */
 static int             g_xj_ready;         /* the presentable journal has movers (read by the presenter) */
@@ -3400,7 +3401,7 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     int sc_x = sx0, sc_y = sy0, sc_w = sx1 - sx0 + 1, sc_h = sy1 - sy0 + 1;
     int count_pixels = !(st->clear && !st->clear_color && !st->clear_alpha);
 
-    if (g_xj_on) {
+    if (g_xj_on && __atomic_load_n(&g_xj_wanted, __ATOMIC_RELAXED)) {
         vk_draw_cmd nc = { .first_vert = first_vert, .vert_count = vert_count, .pipe_key = pipe_key, .tex_slot = tex_slot,
                            .tex_filter = tex_bilinear(st), .sc_x = sc_x, .sc_y = sc_y, .sc_w = sc_w, .sc_h = sc_h,
                            .pc = pc, .count_pixels = count_pixels };

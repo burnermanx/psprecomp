@@ -516,12 +516,16 @@ int psp_render_bga_smooth = 0;
 int psp_render_tex_filter = -1;
 int psp_present_filter = 1;
 int psp_render_aa = 1;
+int psp_render_high_fps = 0;
 int psp_present_out_w, psp_present_out_h;
 
 #ifndef PSPRECOMP_VULKAN
 int psp_render_direct_wanted(void) { return 0; }
 int psp_render_direct_live(void) { return 0; }
 int psp_render_direct_present(int refit) { (void)refit; return -1; }
+int psp_render_direct_present_extra(float phi) { (void)phi; return -1; }
+int psp_render_hfps_ready(void) { return 0; }
+void psp_render_set_hfps_motion(psp_hfps_motion_fn fn) { (void)fn; }
 void psp_render_direct_suspend(void) {}
 #endif
 const char *psp_render_present_name(void) { return psp_render_direct_live() ? "direct" : "copy"; }

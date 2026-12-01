@@ -154,6 +154,20 @@ extern int psp_present_filter;
  * this whole factor with a box filter (1 = off, 2, 4). The host sets psp_render_scale to
  * output scale x factor; the backend ignores a factor that does not divide the scale. */
 extern int psp_render_aa;
+/* High fps (round 42): 0 off, 1 the lane only, 2 the lane and everything that moves steadily (menus). The
+ * guest stays at 59.94 Hz; the Vulkan direct present draws the frame again between two vblanks with the
+ * movers shifted (hfps.h). Needs the direct present (the copy path and the software renderer refuse and
+ * say so in the log). The host tells the renderer whether the notes scroll, and how fast, with a callback
+ * it answers at each publish (guest thread, GE lock held): 1 = the lane moves. */
+extern int psp_render_high_fps;
+typedef struct { float vy, line_y; } psp_hfps_motion;
+typedef int (*psp_hfps_motion_fn)(psp_hfps_motion *out);
+void psp_render_set_hfps_motion(psp_hfps_motion_fn fn);
+/* The presenter's side: the screen rate it paces extras at (0 = unknown, then the frame's own rate), and
+ * the phase of the extra frame to show now, 0..1 vblanks after the frame; psp_render_direct_present's
+ * `extra` argument carries it (negative = the real frame). */
+int psp_render_hfps_ready(void);        /* the frame being shown has movers: extras are worth showing */
+
 /* The window picture size, set by the SDL window (0 = unknown): the copy path reduces the supersampled frame only down to it. */
 extern int psp_present_out_w, psp_present_out_h;
 
@@ -165,6 +179,7 @@ extern int psp_present_out_w, psp_present_out_h;
 int psp_render_direct_wanted(void);
 int psp_render_direct_live(void);
 int psp_render_direct_present(int refit);
+int psp_render_direct_present_extra(float phi);   /* round 42: the same frame again, its movers shifted by phi vblanks; 0 shown, <0 not now */
 void psp_render_direct_suspend(void);
 const char *psp_render_present_name(void);   /* "direct" or "copy" */
 

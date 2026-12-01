@@ -15,6 +15,7 @@
 #include "psprecomp/mem.h"
 #include "psprecomp/hle.h"
 #include "psprecomp/perf.h"
+#include "psprecomp/hfps.h"
 
 #ifdef PSPRECOMP_VULKAN
 
@@ -85,6 +86,7 @@ typedef struct {
     int               layout_ready;
     int               uv_scale;      /* 1, or the pack's integer multiple */
     int               img_w, img_h;  /* size of the image actually allocated */
+    uint64_t          xj_cur, xj_prev;   /* the last two journals (high fps) that draw with it */
 } vk_tex_entry;
 
 typedef struct {
@@ -234,6 +236,50 @@ static VkShaderModule          g_vert_mod;
 static VkShaderModule          g_frag_mod;
 
 static vk_tex_entry            g_tex_cache[MAX_TEX_CACHE];
+
+/* ---- High fps: the journal of a frame's draws (round 42) ----------------------------------------------
+ * Every vk_draw call of the frame is copied (vertices, state) and cut into units (hfps.h). At the publish the
+ * journal is matched against the one before and becomes the one the presenter draws extra frames from:
+ * the colour and depth the frame started from (copies kept at the publish), then every draw again with the
+ * movers shifted. The textures it samples are pinned while it is the presentable one: a slot of the last two
+ * journals is neither overwritten in place nor evicted (the video texture changes under the next frame). */
+#define XJ_MAX_VERTS 131072
+#define XJ_MAX_CMDS  4096
+#define XJ_MAX_UNITS 12288
+typedef struct {
+    uint32_t first, count;
+    VkPipeline pipe;
+    uint64_t pipe_key;
+    int tex_slot, tex_filter, sc_x, sc_y, sc_w, sc_h;
+    float blend_const[4];
+    vk_push_constants pc;
+} xj_cmd;
+typedef struct {
+    vk_vertex *v;  uint32_t nv;
+    xj_cmd *c;     int nc;
+    hfps_unit *u;  int nu;
+    int overflow;
+    uint64_t id;
+    uint32_t scene;
+    int nmov;
+    hfps_motion mo;
+    uint64_t t_pub_us;
+} xj_t;
+static xj_t            g_xj[2];
+static int             g_xj_r;             /* the journal being recorded; the other is the presentable one */
+static int             g_xj_on;            /* high fps is live (direct present, resources made) */
+static uint64_t        g_xj_serial;
+static uint64_t        g_xj_pub_id;        /* the presentable journal's id (0: none), the pin test */
+static int             g_xj_ready;         /* the presentable journal has movers (read by the presenter) */
+static int             g_xj_generic;       /* psp_render_high_fps == 2 */
+static pthread_mutex_t g_xj_m = PTHREAD_MUTEX_INITIALIZER;   /* the journals and the base images: publish against presenter */
+static psp_hfps_motion_fn g_xj_motion_fn;
+static FILE           *g_xj_log;           /* EMOTIONALSENSE_HFPS_LOG: the planned units per published frame */
+static inline int xj_pinned(const vk_tex_entry *e) {
+    const uint64_t p = __atomic_load_n(&g_xj_pub_id, __ATOMIC_ACQUIRE);
+    return p && (e->xj_cur == p || e->xj_prev == p);
+}
+void psp_render_set_hfps_motion(psp_hfps_motion_fn fn) { g_xj_motion_fn = fn; }
 static int                     g_dummy_white_slot = -1;
 static int                     g_dummy_magenta_slot = -1;
 
@@ -954,7 +1000,8 @@ static int alloc_tex_slot(int w, int h) {
     uint64_t oldest = UINT64_MAX;
     for (int i = 2; i < MAX_TEX_CACHE; i++) {
         if (!g_tex_cache[i].used) { best = i; break; }
-        if (g_tex_cache[i].batch_used != g_batch_id && g_tex_cache[i].last_used < oldest) {
+        if (g_tex_cache[i].batch_used != g_batch_id && g_tex_cache[i].last_used < oldest &&
+            !xj_pinned(&g_tex_cache[i])) {
             oldest = g_tex_cache[i].last_used;
             best = i;
         }
@@ -1666,7 +1713,7 @@ static int resolve_texture(const psp_draw_state *st) {
                 e->batch_used = g_batch_id;
                 return i;
             }
-            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h)
+            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && !xj_pinned(e))
                 match_same_geom = i;
         }
     }
@@ -2630,6 +2677,16 @@ VkPhysicalDeviceProperties chosen_props;
     }
 
     g_fbs[0].stg.valid = g_fbs[1].stg.valid = g_stg_z.valid = 0;
+    if (psp_render_high_fps) {
+        if (!g_direct_ok || !RESIDENT)
+            psp_report("vulkan: high fps needs the direct present (a Vulkan window, no EMOTIONALSENSE_VK_PRESENT=copy); it stays off\n");
+        else if (xf_init() != 0)
+            psp_report("vulkan: high fps: its images or buffers could not be created; it stays off\n");
+        else {
+            g_xj_on = 1;
+            psp_report("vulkan: high fps on (%s)\n", g_xj_generic ? "the lane and what moves steadily" : "the lane");
+        }
+    }
     g_vk_inited = 1;
     if (g_direct_ok) __atomic_store_n(&g_direct_live, 1, __ATOMIC_RELEASE);
     psp_report("render: Vulkan backend initialized on %s\n", chosen_props.deviceName);
@@ -3203,6 +3260,47 @@ static void emit_sprite(const psp_vertex *a, const psp_vertex *b) {
                                             u0 * g_uv_scale, v1 * g_uv_scale };
 }
 
+
+/* Copy one vk_draw call into the journal being recorded (guest or GE thread, the renderer is single-threaded). */
+static void xj_record(const vk_draw_cmd *c) {
+    xj_t *j = &g_xj[g_xj_r];
+    if (j->overflow) return;
+    if (j->nv + c->vert_count > XJ_MAX_VERTS || j->nc >= XJ_MAX_CMDS) { j->overflow = 1; return; }
+    vk_vertex *dst = j->v + j->nv;
+    memcpy(dst, g_vbo_ptr + c->first_vert, (size_t)c->vert_count * sizeof(vk_vertex));
+    xj_cmd *x = &j->c[j->nc++];
+    x->first = j->nv; x->count = c->vert_count;
+    x->pipe = VK_NULL_HANDLE; x->pipe_key = c->pipe_key;
+    x->tex_slot = c->tex_slot; x->tex_filter = c->tex_filter;
+    x->sc_x = c->sc_x; x->sc_y = c->sc_y; x->sc_w = c->sc_w; x->sc_h = c->sc_h;
+    memcpy(x->blend_const, c->blend_const, sizeof x->blend_const);
+    x->pc = c->pc;
+    vk_tex_entry *te = &g_tex_cache[c->tex_slot];
+    if (te->xj_cur != j->id) { te->xj_prev = te->xj_cur; te->xj_cur = j->id; }
+    /* units: a call is one unit up to 12 vertices (a sprite is 6, a strip quad 6), else pieces of 6 */
+    const uint32_t n = c->vert_count, chunk = n <= 12 ? n : 6;
+    uint64_t state = c->pipe_key * 0x9E3779B97F4A7C15ull + (uint64_t)c->tex_slot * 131u + (uint64_t)c->pc.flags * 7u +
+                     (uint64_t)(uint32_t)c->pc.tex_w * 31u + (uint64_t)(uint32_t)c->pc.tex_h;
+    for (uint32_t o = 0; o < n && j->nu < XJ_MAX_UNITS; o += chunk) {
+        const uint32_t cnt = chunk < n - o ? chunk : n - o;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (uint32_t i = 0; i < cnt; i++) {
+            const vk_vertex *v = &dst[o + i];
+            if (v->x < x0) x0 = v->x;
+            if (v->x > x1) x1 = v->x;
+            if (v->y < y0) y0 = v->y;
+            if (v->y > y1) y1 = v->y;
+        }
+        hfps_unit *u = &j->u[j->nu++];
+        memset(u, 0, sizeof *u);
+        u->x0 = x0; u->y0 = y0; u->x1 = x1; u->y1 = y1;
+        u->first = j->nv + o; u->count = cnt;
+        u->key = hfps_key(state, cnt, x1 - x0, y1 - y0, dst[o].u, dst[o].v);
+    }
+    if (j->nu >= XJ_MAX_UNITS && n > 0) j->overflow = 1;
+    j->nv += n;
+}
+
 static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     if (!g_vk_inited && vk_init(FB_W, FB_H) != 0) {
         psp_render_software.draw(prim, v, count, st);
@@ -3301,6 +3399,14 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
 
     int sc_x = sx0, sc_y = sy0, sc_w = sx1 - sx0 + 1, sc_h = sy1 - sy0 + 1;
     int count_pixels = !(st->clear && !st->clear_color && !st->clear_alpha);
+
+    if (g_xj_on) {
+        vk_draw_cmd nc = { .first_vert = first_vert, .vert_count = vert_count, .pipe_key = pipe_key, .tex_slot = tex_slot,
+                           .tex_filter = tex_bilinear(st), .sc_x = sc_x, .sc_y = sc_y, .sc_w = sc_w, .sc_h = sc_h,
+                           .pc = pc, .count_pixels = count_pixels };
+        memcpy(nc.blend_const, blend_const, sizeof blend_const);
+        xj_record(&nc);
+    }
 
     /* Merge with previous draw command if state is identical */
     if (g_num_cmds > 0) {

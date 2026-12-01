@@ -107,11 +107,11 @@ static void snap_notify(void) {
     pthread_mutex_unlock(&g_snap_m);
 }
 
-void psp_display_wait_snapshot(uint32_t seq, unsigned ms) {
+void psp_display_wait_snapshot_us(uint32_t seq, uint64_t us) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += ms / 1000u;
-    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    ts.tv_sec += (time_t)(us / 1000000u);
+    ts.tv_nsec += (long)(us % 1000000u) * 1000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_snap_m);
     atomic_fetch_add(&g_snap_waiting, 1);
@@ -120,6 +120,7 @@ void psp_display_wait_snapshot(uint32_t seq, unsigned ms) {
     atomic_fetch_sub(&g_snap_waiting, 1);
     pthread_mutex_unlock(&g_snap_m);
 }
+void psp_display_wait_snapshot(uint32_t seq, unsigned ms) { psp_display_wait_snapshot_us(seq, (uint64_t)ms * 1000u); }
 
 /* Wake the presenter for a reason of its own (a resize, the window closing). */
 void psp_display_wake(void) { snap_notify(); }

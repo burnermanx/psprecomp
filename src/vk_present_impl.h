@@ -113,6 +113,7 @@ static int dp_policy(void) {
     if (e && !strcmp(e, "direct")) return 1;
     if (e && !strcmp(e, "copy")) return 0;
     if (e && *e) psp_log("vulkan: unknown EMOTIONALSENSE_VK_PRESENT '%s', using the default\n", e);
+    if (psp_render_high_fps) return 1;      /* the extra frames are drawn on the GPU: they need the direct present */
 #ifdef __ANDROID__
     return 1;
 #else
@@ -185,7 +186,7 @@ static int dp_init_resources(void) {
         if (dp_make_fence(&g_dp_fence[i], 1)) return -1;
     if (dp_make_fence(&g_rbk_fence, 1) || dp_make_fence(&g_pub_fence, 1)) return -1;
     g_pub_ts = ts_pool(2);
-    for (int i = 0; i < DP_FRAMES; i++) g_dp_ts[i] = ts_pool(3);
+    for (int i = 0; i < DP_FRAMES; i++) g_dp_ts[i] = ts_pool(4);
 
     VkSamplerCreateInfo smp = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -223,6 +224,120 @@ static int dp_init_resources(void) {
     if (vkCreateShaderModule(g_dev, &vs, NULL, &g_dp_vs) != VK_SUCCESS ||
         vkCreateShaderModule(g_dev, &fs, NULL, &g_dp_fs) != VK_SUCCESS) return -1;
     return 0;
+}
+
+
+/* ---- high fps: the images and buffers the extra frames are drawn with (round 42) ----------------------
+ * base/dbase: the colour and depth the published frame started from (what the target held at the publish
+ * before); dsnap: depth at the last publish. xf_*: the extra frame's own target. */
+static VkImage g_base_img, g_dbase_img, g_dsnap_img, g_xf_color, g_xf_depth;
+static VkDeviceMemory g_base_mem, g_dbase_mem, g_dsnap_mem, g_xf_cmem, g_xf_dmem;
+static VkImageView g_xf_cview, g_xf_dview;
+static VkFramebuffer g_xf_fb;
+static VkBuffer g_xf_vbuf;
+static VkDeviceMemory g_xf_vmem;
+static vk_vertex *g_xf_vptr;
+static int g_xj_log_all;            /* EMOTIONALSENSE_HFPS_LOG_ALL=1: the still units too (a diagnosis) */
+static int g_xj_pubs;               /* publishes since the journal was switched on */
+static int g_ov_last_on;            /* the last real present had an overlay layer: extras keep it */
+static int g_dp_xt_used[DP_FRAMES];
+
+static int xf_init(void) {
+    const VkMemoryPropertyFlags host_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkImageView v;
+    VkImage *imgs[3] = { &g_base_img, &g_dbase_img, &g_dsnap_img };
+    VkDeviceMemory *mems[3] = { &g_base_mem, &g_dbase_mem, &g_dsnap_mem };
+    for (int i = 0; i < 3; i++) {
+        const int depth = i > 0;
+        if (create_image((uint32_t)VW, (uint32_t)VH, depth ? VK_FORMAT_D16_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, imgs[i], mems[i], &v) != 0) return -1;
+        vkDestroyImageView(g_dev, v, NULL);
+    }
+    if (create_image((uint32_t)VW, (uint32_t)VH, VK_FORMAT_R8G8B8A8_UNORM,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &g_xf_color, &g_xf_cmem, &g_xf_cview) != 0 ||
+        create_image((uint32_t)VW, (uint32_t)VH, VK_FORMAT_D16_UNORM,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     VK_IMAGE_ASPECT_DEPTH_BIT, &g_xf_depth, &g_xf_dmem, &g_xf_dview) != 0) return -1;
+    VkImageView fv[2] = { g_xf_cview, g_xf_dview };
+    VkFramebufferCreateInfo fbci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = g_render_pass,
+                                     .attachmentCount = 2, .pAttachments = fv, .width = (uint32_t)VW, .height = (uint32_t)VH, .layers = 1 };
+    if (vkCreateFramebuffer(g_dev, &fbci, NULL, &g_xf_fb) != VK_SUCCESS) return -1;
+    if (create_buffer("hfps-vbo", (VkDeviceSize)DP_FRAMES * XJ_MAX_VERTS * sizeof(vk_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                      host_props, 0, &g_xf_vbuf, &g_xf_vmem, (void **)&g_xf_vptr, NULL, NULL) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        g_xj[i].v = (vk_vertex *)malloc((size_t)XJ_MAX_VERTS * sizeof(vk_vertex));
+        g_xj[i].c = (xj_cmd *)malloc((size_t)XJ_MAX_CMDS * sizeof(xj_cmd));
+        g_xj[i].u = (hfps_unit *)malloc((size_t)XJ_MAX_UNITS * sizeof(hfps_unit));
+        if (!g_xj[i].v || !g_xj[i].c || !g_xj[i].u) return -1;
+        g_xj[i].id = 0;
+    }
+    g_xj_r = 0;
+    g_xj[0].id = ++g_xj_serial;
+    g_xj_generic = psp_render_high_fps >= 2;
+    const char *lg = getenv("EMOTIONALSENSE_HFPS_LOG");
+    if (lg && *lg) g_xj_log = fopen(lg, "w");
+    const char *la = getenv("EMOTIONALSENSE_HFPS_LOG_ALL");
+    g_xj_log_all = la && *la && *la != '0';
+    return 0;
+}
+
+static void dp_barrier_a(VkCommandBuffer cb, VkImage img, VkImageAspectFlags asp, VkPipelineStageFlags ss, VkPipelineStageFlags ds,
+                         VkAccessFlags sa, VkAccessFlags da, VkImageLayout ol, VkImageLayout nl) {
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = sa, .dstAccessMask = da,
+        .oldLayout = ol, .newLayout = nl, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img, .subresourceRange = { asp, 0, 1, 0, 1 } };
+    vkCmdPipelineBarrier(cb, ss, ds, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* image -> image whole copy of the target size, `dst` replaced (contents not needed), left as transfer source */
+static void xf_copy(VkCommandBuffer cb, VkImage src, VkImage dst, VkImageAspectFlags asp) {
+    dp_barrier_a(cb, dst, asp, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy c = { .srcSubresource = { asp, 0, 0, 1 }, .dstSubresource = { asp, 0, 0, 1 }, .extent = { (uint32_t)VW, (uint32_t)VH, 1 } };
+    vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    dp_barrier_a(cb, dst, asp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+}
+
+/* The guest thread, at the publish, with g_xj_m held and the colour target already a transfer source: the
+ * journal of the frame becomes the presentable one. */
+static void xj_publish(uint64_t vb) {
+    xj_t *r = &g_xj[g_xj_r], *p = &g_xj[g_xj_r ^ 1];
+    const int prev_ok = g_xj_pubs > 0 && !p->overflow && p->nv > 0 && p->scene == (uint32_t)psp_scene_now();
+    r->scene = (uint32_t)psp_scene_now();
+    memset(&r->mo, 0, sizeof r->mo);
+    psp_hfps_motion m = { 0, 0 };
+    if (g_xj_motion_fn && g_xj_motion_fn(&m)) { r->mo.active = 1; r->mo.vy = m.vy; r->mo.line_y = m.line_y; }
+    r->nmov = 0;
+    if (!r->overflow && r->nv > 0) {
+        for (int i = 0; i < r->nc; i++) r->c[i].pipe = get_pipeline(r->c[i].pipe_key);
+        r->nmov = hfps_plan(r->u, r->nu, prev_ok ? p->u : NULL, prev_ok ? p->nu : 0, &r->mo, g_xj_generic);
+    }
+    r->t_pub_us = dp_us();
+    if (g_xj_log && (r->nmov || g_xj_log_all)) {
+        fprintf(g_xj_log, "F %llu %d %.4f %.2f\n", (unsigned long long)vb, r->nmov, (double)r->mo.vy, (double)r->mo.line_y);
+        for (int i = 0; i < r->nu; i++) {
+            const hfps_unit *u = &r->u[i];
+            if (u->sx == 0 && u->sy == 0 && !g_xj_log_all) continue;
+            int slot = -1;
+            for (int k = 0; k < r->nc; k++) if (u->first >= r->c[k].first && u->first < r->c[k].first + r->c[k].count) { slot = r->c[k].tex_slot; break; }
+            fprintf(g_xj_log, "U %llu %08x %.3f %.3f %.3f %.3f %.3f %.3f %d %d %.3f %.3f\n", (unsigned long long)vb,
+                    slot >= 0 ? g_tex_cache[slot].tex_addr : 0u, (double)u->x0, (double)u->y0, (double)u->x1, (double)u->y1,
+                    (double)u->sx, (double)u->sy, (int)u->lane, (int)u->has_d, (double)u->dx, (double)u->dy);
+        }
+        fflush(g_xj_log);
+    }
+    __atomic_store_n(&g_xj_pub_id, r->id, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xj_ready, r->nmov > 0 && !r->overflow, __ATOMIC_RELEASE);
+    g_xj_pubs++;
+    g_xj_r ^= 1;
+    xj_t *n = &g_xj[g_xj_r];
+    n->nv = 0; n->nc = 0; n->nu = 0; n->overflow = 0; n->nmov = 0;
+    n->id = ++g_xj_serial;
 }
 
 /* ---- swapchain (the presenter's thread; everything below holds g_dp_lock) --- */
@@ -422,7 +537,8 @@ static int dp_swapchain(void) {
         usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         g_dp_shot_ok = 1;
     }
-    uint32_t want = caps.minImageCount + 1;
+    /* High fps presents at the screen rate: the fewer images, the fewer frames queued ahead of the screen (latency) */
+    uint32_t want = g_xj_on ? (caps.minImageCount < 2 ? 2 : caps.minImageCount) : caps.minImageCount + 1;
     if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
     if (want > DP_MAX_IMG) want = DP_MAX_IMG;
     VkSwapchainCreateInfoKHR sc = {
@@ -497,6 +613,7 @@ static void dp_publish_front(void) {
         g_pub_ts_used = 0;
     }
     vkResetFences(g_dev, 1, &g_pub_fence);
+    if (g_xj_on) pthread_mutex_lock(&g_xj_m);      /* the presenter's extra frame uses the images this changes */
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkResetCommandBuffer(g_pub_cmd, 0);
@@ -509,6 +626,10 @@ static void dp_publish_front(void) {
     dp_barrier(g_pub_cmd, g_color_img, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    if (g_xj_on && g_xj_pubs > 0) {     /* the frame this one started from: what the front image holds, and the depth then */
+        xf_copy(g_pub_cmd, g_front_img, g_base_img, VK_IMAGE_ASPECT_COLOR_BIT);
+        xf_copy(g_pub_cmd, g_dsnap_img, g_dbase_img, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
     /* Whatever the front image held is replaced whole; the blit that may still be reading it was
      * submitted earlier on this queue, hence the transfer-stage dependency. */
     dp_barrier(g_pub_cmd, g_front_img, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -524,12 +645,23 @@ static void dp_publish_front(void) {
     dp_barrier(g_pub_cmd, g_color_img, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (g_xj_on) {                      /* the depth at this publish, for the next frame's base */
+        dp_barrier_a(g_pub_cmd, g_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        xf_copy(g_pub_cmd, g_depth_img, g_dsnap_img, VK_IMAGE_ASPECT_DEPTH_BIT);
+        dp_barrier_a(g_pub_cmd, g_depth_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
     if (pts) { ts_write(g_pub_cmd, g_pub_ts, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); g_pub_ts_used = 1; }
     vkEndCommandBuffer(g_pub_cmd);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_pub_cmd };
     qsubmit(&si, g_pub_fence);
     g_front_valid = 1;
     g_front_vb = psp_display_vblanks();
+    if (g_xj_on) { xj_publish(g_front_vb); pthread_mutex_unlock(&g_xj_m); }
 }
 
 /* ---- the presenter -------------------------------------------------------- */
@@ -686,8 +818,85 @@ static void dp_write_shot(const uint8_t *px, uint32_t w, uint32_t h, int bgra, c
     fclose(f);
 }
 
-static int dp_present_locked(int refit) {
+
+/* The presenter's extra frame: the presentable journal's frame drawn again from the base it started from with
+ * its movers `phi` vblanks on. Takes g_xj_m and keeps it on success (the caller releases it after the submit:
+ * the publish must not change the base or the journal in between). Returns the image holding it, as a transfer
+ * source, or NULL (then the lock is not held). */
+static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi) {
+    pthread_mutex_lock(&g_xj_m);
+    xj_t *j = &g_xj[g_xj_r ^ 1];
+    if (!__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) || j->id != g_xj_pub_id || j->overflow || j->nv == 0 || g_xj_pubs < 2) {
+        pthread_mutex_unlock(&g_xj_m);
+        return NULL;
+    }
+    vk_vertex *dst = g_xf_vptr + (size_t)slot * XJ_MAX_VERTS;
+    memcpy(dst, j->v, (size_t)j->nv * sizeof(vk_vertex));
+    for (int i = 0; i < j->nu; i++) {
+        const hfps_unit *u = &j->u[i];
+        if (u->sx == 0.f && u->sy == 0.f) continue;
+        float sh[2];
+        hfps_shift(u, &j->mo, phi, sh);
+        for (uint32_t k = 0; k < u->count; k++) { dst[u->first + k].x += sh[0]; dst[u->first + k].y += sh[1]; }
+    }
+    /* the frame's start: the colour and depth the target held before it */
+    dp_barrier_a(cb, g_xf_color, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    dp_barrier_a(cb, g_xf_depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy cc = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                       .extent = { (uint32_t)VW, (uint32_t)VH, 1 } };
+    vkCmdCopyImage(cb, g_base_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_xf_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cc);
+    VkImageCopy dc = { .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+                       .extent = { (uint32_t)VW, (uint32_t)VH, 1 } };
+    vkCmdCopyImage(cb, g_dbase_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_xf_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dc);
+    dp_barrier_a(cb, g_xf_color, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    dp_barrier_a(cb, g_xf_depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderPassBeginInfo rpbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_render_pass,
+                                   .framebuffer = g_xf_fb, .renderArea = { { 0, 0 }, { (uint32_t)VW, (uint32_t)VH } } };
+    vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp = { 0.f, 0.f, (float)VW, (float)VH, 0.f, 1.f };
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    VkDeviceSize voff = (VkDeviceSize)slot * XJ_MAX_VERTS * sizeof(vk_vertex);
+    vkCmdBindVertexBuffers(cb, 0, 1, &g_xf_vbuf, &voff);
+    VkPipeline last_pipe = VK_NULL_HANDLE;
+    int last_tex = -1, last_sc[4] = { -1, -1, -1, -1 };
+    for (int i = 0; i < j->nc; i++) {
+        const xj_cmd *c = &j->c[i];
+        if (!c->pipe) continue;
+        if (c->pipe != last_pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipe); last_pipe = c->pipe; }
+        const int want_tex = c->tex_slot * 2 + (c->tex_filter ? 1 : 0);
+        if (want_tex != last_tex) {
+            const vk_tex_entry *te = &g_tex_cache[c->tex_slot];
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 0, 1,
+                                    c->tex_filter ? &te->desc_set_linear : &te->desc_set, 0, NULL);
+            last_tex = want_tex;
+        }
+        if (c->sc_x != last_sc[0] || c->sc_y != last_sc[1] || c->sc_w != last_sc[2] || c->sc_h != last_sc[3]) {
+            VkRect2D sc = { { c->sc_x * g_scale, c->sc_y * g_scale }, { (uint32_t)(c->sc_w * g_scale), (uint32_t)(c->sc_h * g_scale) } };
+            vkCmdSetScissor(cb, 0, 1, &sc);
+            last_sc[0] = c->sc_x; last_sc[1] = c->sc_y; last_sc[2] = c->sc_w; last_sc[3] = c->sc_h;
+        }
+        vkCmdSetBlendConstants(cb, c->blend_const);
+        vkCmdPushConstants(cb, g_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(vk_push_constants), &c->pc);
+        vkCmdDraw(cb, c->count, 1, c->first, 0);
+    }
+    vkCmdEndRenderPass(cb);
+    dp_barrier_a(cb, g_xf_color, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    return g_xf_color;
+}
+
+static int dp_present_locked(int refit, float phi) {
     if (!g_front_valid) return 1;
+    const int extra = phi >= 0.f;
+    /* An extra frame needs the journal of a frame with movers, and no overlay that reads the frame back. */
+    if (extra && (!g_xj_on || !__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) || psp_window_overlay_needs_frame())) return 1;
     if (!g_dp_sc || refit || g_dp_need_new) {
         if (dp_swapchain() != 0) return -1;
     }
@@ -715,22 +924,31 @@ static int dp_present_locked(int refit) {
             }
         }
     }
-    const int want_shot = g_dp_shot_ok && shot_next < shot_n && g_front_vb >= shot_vb[shot_next];
+    static int shot_extra = -1;      /* EMOTIONALSENSE_HFPS_SHOT_EXTRA=1: the capture is of the first extra frame at or after the vblank */
+    if (shot_extra < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_SHOT_EXTRA"); shot_extra = e && *e && *e != '0'; }
+    const int want_shot = g_dp_shot_ok && shot_next < shot_n && g_front_vb >= shot_vb[shot_next] && extra == shot_extra;
 
     uint64_t w0 = dp_us();
     vkWaitForFences(g_dev, 1, &g_dp_fence[f], VK_TRUE, UINT64_MAX);
     waited += dp_us() - w0;
     if (g_dp_ts[f] && g_dp_ts_used[f]) {
-        uint64_t t[3];
-        if (vkGetQueryPoolResults(g_dev, g_dp_ts[f], 0, 3, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            psp_perf_gpu(PSP_GPU_BLIT, ts_ns(t[0], t[1]));
+        uint64_t t[4];
+        if (vkGetQueryPoolResults(g_dev, g_dp_ts[f], 0, 4, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            if (g_dp_xt_used[f]) {
+                psp_perf_gpu(PSP_GPU_REPLAY, ts_ns(t[0], t[3]));
+                psp_perf_gpu(PSP_GPU_BLIT, ts_ns(t[3], t[1]));
+            } else {
+                psp_perf_gpu(PSP_GPU_BLIT, ts_ns(t[0], t[1]));
+            }
             psp_perf_gpu(PSP_GPU_OVERLAY, ts_ns(t[1], t[2]));
         }
         g_dp_ts_used[f] = 0;
     }
 
     int ov_fresh = 0;
-    const int ov_on = dp_overlay(&ov_fresh);
+    int ov_on;
+    if (extra) ov_on = g_ov_last_on;           /* the overlay changes per guest vblank, not per refresh */
+    else { ov_on = dp_overlay(&ov_fresh); g_ov_last_on = ov_on; }
     if (ov_on && ov_fresh) {
         /* The staging memory is about to change: the frame still in flight may be copying from it. */
         w0 = dp_us();
@@ -783,7 +1001,7 @@ static int dp_present_locked(int refit) {
     vkBeginCommandBuffer(cb, &bi);
     const int pts = g_dp_ts[f] && ts_on();
     if (pts) {
-        vkCmdResetQueryPool(cb, g_dp_ts[f], 0, 3);
+        vkCmdResetQueryPool(cb, g_dp_ts[f], 0, 4);
         ts_write(cb, g_dp_ts[f], 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
     if (ov_on && ov_fresh) {
@@ -827,6 +1045,14 @@ static int dp_present_locked(int refit) {
      * then the final filter. sharp = whole-number nearest prescale, then linear to the final size;
      * it needs at least 2x to be worth it, below that it is plain linear. */
     VkImage cur = g_front_img;
+    int xj_locked = 0, did_extra = 0;
+    if (extra) {
+        VkImage x = dp_record_extra(cb, f, phi);
+        if (x) { cur = x; xj_locked = 1; did_extra = 1; }
+        else if (pts) { /* nothing recorded: the stamps below still read as zero-length */ }
+    }
+    if (pts) ts_write(cb, g_dp_ts[f], 3, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    g_dp_xt_used[f] = pts && did_extra;
     int cw = fw, ch = fh;
     /* Box-filter halvings only while the half still covers the final rectangle (drawn size -> window
      * rectangle without a later enlargement); the last step to the exact size is the final linear blit. */
@@ -911,6 +1137,7 @@ static int dp_present_locked(int refit) {
                             .pImageIndices = &idx };
     pthread_mutex_lock(&g_q_lock);
     vkQueueSubmit(g_queue, 1, &sub, g_dp_fence[f]);
+    if (xj_locked) pthread_mutex_unlock(&g_xj_m);     /* the publish may go on: the replay is queued before its copies */
     w0 = dp_us();
     r = vkQueuePresentKHR(g_queue, &pi);
     waited += dp_us() - w0;
@@ -960,8 +1187,10 @@ static int dp_present_locked(int refit) {
     }
 
     if (psp_perf_on) {
+        if (did_extra) psp_perf_count(PSP_PERF_HFPS_EXTRAS);
         psp_perf_count(PSP_PERF_PRESENTS);
         psp_perf_add(PSP_PERF_PRESENT_US, dp_us() - t0);
+        if (did_extra) psp_perf_add(PSP_PERF_HFPS_US, dp_us() - t0);
         psp_perf_add(PSP_PERF_PRESENT_WAIT_US, waited);
     }
     return 0;
@@ -972,10 +1201,20 @@ static int dp_present_locked(int refit) {
 int psp_render_direct_present(int refit) {
     if (!__atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE)) return -1;
     pthread_mutex_lock(&g_dp_lock);
-    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(refit) : -1;
+    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(refit, -1.f) : -1;
     pthread_mutex_unlock(&g_dp_lock);
     return rc;
 }
+
+int psp_render_direct_present_extra(float phi) {
+    if (!__atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) || !g_xj_on) return -1;
+    pthread_mutex_lock(&g_dp_lock);
+    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(0, phi < 0.f ? 0.f : phi > 1.f ? 1.f : phi) : -1;
+    pthread_mutex_unlock(&g_dp_lock);
+    return rc;
+}
+
+int psp_render_hfps_ready(void) { return g_xj_on && __atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE); }
 
 /* The Android activity went to the background: its window is about to disappear, and the surface
  * with it. Give both up; the next presentation makes new ones. */

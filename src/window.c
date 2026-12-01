@@ -478,6 +478,24 @@ static char g_vk_err[256];
  * blocks in SDL_RenderPresent (vsync) without holding up anything else. */
 static int present_direct(void) {
     uint32_t snap_seq = 0;
+    /* High fps (round 42): between two guest frames the same frame is drawn again with its movers shifted
+     * (hfps.h), once per refresh of the screen. The pace is the screen's: its own vsync (FIFO) throttles
+     * the present call, and for MAILBOX/IMMEDIATE and as a bound the period below, from the display mode
+     * (EMOTIONALSENSE_HIGH_FPS_RATE=<hz> overrides it, for measuring). The guest is never waited for. */
+    const int hf = psp_render_high_fps > 0;
+    uint64_t period_us = 16667, t_last = 0, t_pub = 0;
+    if (hf) {
+        int hz = 0;
+        const char *e = getenv("EMOTIONALSENSE_HIGH_FPS_RATE");
+        if (e && *e) hz = atoi(e);
+        if (hz <= 0 && g_win) {
+            SDL_DisplayMode dm;
+            if (SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(g_win), &dm) == 0) hz = dm.refresh_rate;
+        }
+        if (hz < 30 || hz > 1000) hz = 60;
+        period_us = 1000000u / (uint64_t)hz;
+        psp_log("window: high fps, extra frames paced at %d Hz\n", hz);
+    }
     while (!atomic_load(&g_closed)) {
 #ifdef __ANDROID__
         if (atomic_load(&g_paused)) {
@@ -500,6 +518,19 @@ static int present_direct(void) {
                 SDL_Delay(20);
                 continue;
             }
+            if (hf) { t_last = psp_host_mono_us(); if (fresh) t_pub = psp_display_snap_us(); }
+            continue;
+        }
+        if (hf && psp_render_hfps_ready()) {
+            uint64_t now = psp_host_mono_us();
+            if (t_last && now + 300 < t_last + period_us) {
+                psp_display_wait_snapshot_us(snap_seq, t_last + period_us - 300 - now);
+                continue;
+            }
+            const float phi = t_pub ? (float)(now - t_pub) / 16683.0f : 0.f;
+            const int rc = psp_render_direct_present_extra(phi);
+            t_last = psp_host_mono_us();
+            if (rc == 0) continue;
         }
         psp_display_wait_snapshot(snap_seq, 100);
     }

@@ -158,6 +158,7 @@ uint32_t psp_display_seq(void);
 void     psp_display_copy_latest(uint32_t *out, uint32_t *seq);
 /* Sleep until a frame newer than `seq` is published, or `ms` pass. */
 void     psp_display_wait_snapshot(uint32_t seq, unsigned ms);
+void     psp_display_wait_snapshot_us(uint32_t seq, uint64_t us);
 /* Wake a presenter sleeping in the call above (its other flags changed). */
 void     psp_display_wake(void);
 /* Size of the last completed frame: 480x272, or the backend's internal

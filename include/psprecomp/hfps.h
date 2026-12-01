@@ -1,0 +1,46 @@
+/* psprecomp -- extrapolation of moving sprites between two guest vblanks (high fps, round 42).
+ *
+ * The guest still runs at 59.94 Hz. The renderer keeps a journal of each frame's draws, cut into "units"
+ * (one sprite quad, one pair of triangles). This file is the part that does not know Vulkan: it matches
+ * the units of the frame just finished against the frame before and decides, per unit, how far it moves
+ * in one guest vblank (hfps_unit.sx/sy, in 480x272 pixels), so the presenter can draw the frame again
+ * at any time between two vblanks with the movers shifted by step * (time since the frame / vblank).
+ *
+ * Two sources of motion:
+ *   - the lane: when the host knows the notes scroll (hfps_motion.active) a unit whose measured step
+ *     is that speed (vy, pixels per vblank, downwards) moves at vy exactly; it is cut at the judgment line;
+ *   - anything else (menus), only with `generic`: a unit that moved by the same step in two frames in a
+ *     row keeps moving by it. The rest repeats.
+ */
+#ifndef PSPRECOMP_HFPS_H
+#define PSPRECOMP_HFPS_H
+
+#include <stdint.h>
+
+typedef struct {
+    uint64_t key;               /* identity: texture, state, size, texture coordinates */
+    float    x0, y0, x1, y1;    /* bounding box of its vertices, 480x272 pixels */
+    float    dx, dy;            /* measured step since the frame before (has_d) */
+    float    sx, sy;            /* step per guest vblank to extrapolate with; 0 = repeat */
+    uint32_t first, count;      /* its vertices in the journal */
+    uint8_t  has_d;
+    uint8_t  lane;              /* moves with the lane model: cut at the judgment line */
+} hfps_unit;
+
+typedef struct {
+    int   active;               /* the notes are scrolling (a song is playing, not paused) */
+    float vy;                   /* lane step per vblank, pixels, downwards */
+    float line_y;               /* judgment line */
+} hfps_motion;
+
+/* Decide the steps of `cur` from `prev` (the frame before; NULL or 0 units = none). Returns how many
+ * units got a step. Units are matched by key, nearest step first. */
+int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const hfps_motion *mo, int generic);
+
+/* The shift of `u` at phase `phi` (vblanks since the frame, 0..1): out[0] = x, out[1] = y. */
+void hfps_shift(const hfps_unit *u, const hfps_motion *mo, float phi, float out[2]);
+
+/* The key of a unit (a hash of what is not its position). */
+uint64_t hfps_key(uint64_t state, uint32_t nverts, float w, float h, float u0, float v0);
+
+#endif

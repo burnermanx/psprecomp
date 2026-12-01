@@ -24,6 +24,7 @@ void psp_perf_stop(void);               /* prints the cumulative top calls */
 
 /* Counters (call only when psp_perf_on). */
 void psp_perf_count(int which);
+void psp_perf_present_done(uint64_t now_us);   /* a present call returned: the interval to the last one goes in the histogram */
 void psp_perf_add(int which, uint64_t n);
 enum {
     PSP_PERF_SWITCH,        /* baton acquired by a thread that was waiting */

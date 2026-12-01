@@ -89,6 +89,7 @@ int psp_window_overlay_rects(int (*r)[4], int max);
 
 /* Drawable height in pixels, or 0 when there is no window. */
 int psp_window_height(void);
+int psp_window_output_size(int *w, int *h);   /* the final size of the picture (full screen: the output's), 0 if unknown */
 
 /* Direct present (Vulkan renderer, round 38d). The window can be created as a Vulkan window; the
  * renderer then makes its own surface and swapchain on it and the presenter thread asks it to show

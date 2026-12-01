@@ -511,6 +511,7 @@ const psp_render_backend psp_render_null = {
 };
 
 int psp_render_scale = 1;
+int psp_render_native_w, psp_render_native_h;
 int psp_render_subpixel = 1;
 int psp_render_bga_smooth = 0;
 int psp_render_tex_filter = -1;
@@ -523,7 +524,8 @@ int psp_present_out_w, psp_present_out_h;
 int psp_render_direct_wanted(void) { return 0; }
 int psp_render_direct_live(void) { return 0; }
 int psp_render_direct_present(int refit) { (void)refit; return -1; }
-int psp_render_direct_present_extra(float phi) { (void)phi; return -1; }
+int psp_render_direct_present_extra(uint64_t t_pub_us) { (void)t_pub_us; return -1; }
+int psp_render_present_paces(void) { return 0; }
 int psp_render_hfps_ready(void) { return 0; }
 void psp_render_hfps_rate(int hz) { (void)hz; }
 void psp_render_set_hfps_motion(psp_hfps_motion_fn fn) { (void)fn; }

@@ -44,8 +44,24 @@
 static int g_scale = 1;
 static int g_aa = 1;                 /* supersampling factor: shown reduced by this much (psp_render_aa) */
 static uint32_t *g_aa_px;            /* the reduced frame, for the copy path and captures */
-#define VW (FB_W * g_scale)
-#define VH (FB_H * g_scale)
+/* Native resolution (psp_render_native_w/h, round 42b): the target is the size of the output's picture, not a whole
+ * multiple of the frame; vertices reach it through the clip space already, only the scissors and the overlay
+ * rectangles need the factors (g_fx, g_fy). g_scale then is the whole number above, for the decisions that ask "above 1x?". */
+static int g_vw = FB_W, g_vh = FB_H;
+static float g_fx = 1.f, g_fy = 1.f;
+#define VW g_vw
+#define VH g_vh
+/* a rectangle in frame pixels (x0, y0, w, h) to target pixels, edges rounded to the nearest */
+static VkRect2D vk_scale_rect(int x, int y, int w, int h) {
+    int x0 = (int)lroundf((float)x * g_fx), y0 = (int)lroundf((float)y * g_fy);
+    int x1 = (int)lroundf((float)(x + w) * g_fx), y1 = (int)lroundf((float)(y + h) * g_fy);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_vw) x1 = g_vw;
+    if (y1 > g_vh) y1 = g_vh;
+    VkRect2D r = { { x0, y0 }, { (uint32_t)(x1 > x0 ? x1 - x0 : 0), (uint32_t)(y1 > y0 ? y1 - y0 : 0) } };
+    return r;
+}
 
 #define MAX_VBO_VERTS     262144
 #define MAX_DRAW_CMDS     16384
@@ -269,6 +285,9 @@ static xj_t            g_xj[2];
 static int             g_xj_r;             /* the journal being recorded; the other is the presentable one */
 static int             g_xj_on;            /* high fps is live (direct present, resources made) */
 static int             g_xj_wanted;        /* ... and the screen is faster than 60 Hz (psp_render_hfps_rate): only then is a journal kept */
+static int             g_xj_hz;            /* the screen rate the presenter reported */
+static uint64_t        g_xj_tpub_us;       /* when the frame the extras are drawn from was published (host monotonic) */
+static int             g_dp_fifo;          /* the swapchain is FIFO: the present call itself paces the presenter */
 static uint64_t        g_xj_serial;
 static uint64_t        g_xj_pub_id;        /* the presentable journal's id (0: none), the pin test */
 static int             g_xj_ready;         /* the presentable journal has movers (read by the presenter) */
@@ -2399,6 +2418,15 @@ VkPhysicalDeviceProperties chosen_props;
     /* Attachments */
     g_scale = psp_render_scale < 1 ? 1 : psp_render_scale > 8 ? 8 : psp_render_scale;
     g_aa = (psp_render_aa == 2 || psp_render_aa == 4) && g_scale % psp_render_aa == 0 ? psp_render_aa : 1;
+    g_vw = FB_W * g_scale; g_vh = FB_H * g_scale; g_fx = g_fy = (float)g_scale;
+    if (psp_render_native_w > 0 && psp_render_native_h > 0 && g_direct_ok) {
+        g_vw = psp_render_native_w > FB_W * 8 ? FB_W * 8 : psp_render_native_w < FB_W ? FB_W : psp_render_native_w;
+        g_vh = psp_render_native_h > FB_H * 8 ? FB_H * 8 : psp_render_native_h < FB_H ? FB_H : psp_render_native_h;
+        g_fx = (float)g_vw / (float)FB_W; g_fy = (float)g_vh / (float)FB_H;
+        g_scale = (g_vw + FB_W - 1) / FB_W > (g_vh + FB_H - 1) / FB_H ? (g_vw + FB_W - 1) / FB_W : (g_vh + FB_H - 1) / FB_H;
+        g_aa = 1;
+        psp_report("vulkan: native resolution, the frame is %dx%d (%.3fx)\n", g_vw, g_vh, (double)g_fy);
+    }
     /* Before the first frame: a decode in the middle of a song starves the
      * audio ring, which is measured, not theoretical. */
     pack_scan();
@@ -3014,8 +3042,7 @@ static void vk_flush(void) {
         }
         if (dc->sc_x != last_sc[0] || dc->sc_y != last_sc[1] ||
             dc->sc_w != last_sc[2] || dc->sc_h != last_sc[3]) {
-            VkRect2D sc = { { dc->sc_x * g_scale, dc->sc_y * g_scale },
-                            { (uint32_t)(dc->sc_w * g_scale), (uint32_t)(dc->sc_h * g_scale) } };
+            VkRect2D sc = vk_scale_rect(dc->sc_x, dc->sc_y, dc->sc_w, dc->sc_h);
             vkCmdSetScissor(cmd, 0, 1, &sc);
             last_sc[0] = dc->sc_x; last_sc[1] = dc->sc_y;
             last_sc[2] = dc->sc_w; last_sc[3] = dc->sc_h;

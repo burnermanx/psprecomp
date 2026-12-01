@@ -122,6 +122,9 @@ typedef struct {
  * software renderer ignores it and stays at 1x, because it is the oracle the
  * others are checked against. */
 extern int psp_render_scale;
+/* Native resolution (0 = off): the Vulkan renderer's resident frame is exactly this size (the output's picture, not a whole
+ * multiple of 480x272); psp_render_scale then is the whole number above it. Only the direct present uses it. */
+extern int psp_render_native_w, psp_render_native_h;
 
 /* Sub-pixel vertices. The game places the notes and bar lines of the
  * gameplay lane at fractional pixel positions (a quarter of a pixel steps,
@@ -180,7 +183,8 @@ extern int psp_present_out_w, psp_present_out_h;
 int psp_render_direct_wanted(void);
 int psp_render_direct_live(void);
 int psp_render_direct_present(int refit);
-int psp_render_direct_present_extra(float phi);   /* round 42: the same frame again, its movers shifted by phi vblanks; 0 shown, <0 not now */
+int psp_render_direct_present_extra(uint64_t t_pub_us);   /* round 42: the same frame again (published at t_pub_us, host monotonic), its movers shifted by the phase it will have when the screen shows it; 0 shown, <0 not now */
+int psp_render_present_paces(void);   /* the swapchain is FIFO: the present call itself holds the presenter to the screen's refresh */
 void psp_render_direct_suspend(void);
 const char *psp_render_present_name(void);   /* "direct" or "copy" */
 

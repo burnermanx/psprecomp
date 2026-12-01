@@ -411,12 +411,16 @@ static uint32_t pad(SDL_GameController *gc, uint8_t *ax, uint8_t *ay, uint32_t *
  * and a 1080p window cannot hold it whole, so let SDL scale by aspect instead
  * of cropping the bottom rows. */
 static atomic_int g_win_h;          /* drawable height, for --internal-scale auto */
+static atomic_int g_win_w;          /* drawable width */
 static atomic_int g_desk_h;         /* desktop (output) height */
+static atomic_int g_desk_w;
+static atomic_int g_start_fs;       /* the window was created full screen */
 
 static void fit_scale(SDL_Renderer *ren, int w, int h) {
     int dw = 0, dh = 0;
     SDL_GetRendererOutputSize(ren, &dw, &dh);
     atomic_store(&g_win_h, dh);
+    atomic_store(&g_win_w, dw);
     SDL_RenderSetIntegerScale(ren, (dw > 0 && dh > 0 && dw % w == 0 && dh % h == 0)
                                    ? SDL_TRUE : SDL_FALSE);
 }
@@ -540,22 +544,27 @@ static int present_direct(void) {
         }
         if (hf && psp_render_hfps_ready()) {
             uint64_t now = psp_host_mono_us();
-            if (now + 300 < t_due) {
+            /* FIFO: the present call is held to the screen's refresh (two images), so the next frame goes at once and every
+             * refresh gets one, at the screen's own cadence. Without that (MAILBOX, IMMEDIATE) a schedule at the display
+             * rate keeps the loop from spinning. */
+            if (!psp_render_present_paces() && now + 300 < t_due) {
                 psp_display_wait_snapshot_us(snap_seq, t_due - 300 - now);
                 continue;
             }
-            const float phi = t_pub ? (float)(now - t_pub) / 16683.0f : 0.f;
-            if (phi > 1.0f) {                    /* the next real frame is late: the screen already shows where it will be */
+            if (t_pub && now - t_pub > 16683u) {  /* the next real frame is late: the screen already shows where it will be */
                 t_due = now;
                 psp_display_wait_snapshot_us(snap_seq, period_us);
                 continue;
             }
-            const int rc = psp_render_direct_present_extra(phi);
+            const int rc = psp_render_direct_present_extra(t_pub);
             t_due += period_us;
             now = psp_host_mono_us();
             if (now > t_due + period_us) t_due = now;      /* far behind (a stall): do not burst to catch up */
             if (rc == 0) continue;
         }
+        /* Nothing moves in this frame (a gap between notes, the pause): on a FIFO swapchain show it again at the refresh anyway,
+         * so the cadence stays the screen's. Costs one blit, no journal replay. */
+        if (hf && hz > 62 && psp_render_present_paces() && !psp_window_overlay_needs_frame() && psp_render_direct_present(0) == 0) continue;
         psp_display_wait_snapshot(snap_seq, 100);
     }
     return 0;
@@ -881,10 +890,14 @@ static int window_main(void *arg) {
         int dw = 0, dh = 0;
         SDL_Vulkan_GetDrawableSize(win, &dw, &dh);
         atomic_store(&g_win_h, dh);
+        atomic_store(&g_win_w, dw);
     }
     if (win) {
         SDL_DisplayMode dm;
-        if (SDL_GetDesktopDisplayMode(SDL_GetWindowDisplayIndex(win), &dm) == 0) atomic_store(&g_desk_h, dm.h);
+        if (SDL_GetDesktopDisplayMode(SDL_GetWindowDisplayIndex(win), &dm) == 0) { atomic_store(&g_desk_h, dm.h); atomic_store(&g_desk_w, dm.w); }
+        /* A window that starts full screen is not at its final size yet (the compositor sizes it a moment later): the
+         * auto scale reads the output's height then, not the initial window's. */
+        atomic_store(&g_start_fs, (SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0);
     }
     if (win && getenv("EMOTIONALSENSE_TRACE_MODES")) {
         int di = SDL_GetWindowDisplayIndex(win);
@@ -1128,7 +1141,15 @@ void psp_window_direct_state(int state) { atomic_store(&g_direct_state, state); 
  * (the desktop mode) counts, not the window's. */
 int psp_window_height(void) {
     int h = atomic_load(&g_win_h), d = atomic_load(&g_desk_h);
-    return (on_gamescope() && d > h) ? d : h;
+    return ((on_gamescope() || atomic_load(&g_start_fs)) && d > h) ? d : h;
+}
+
+/* The size the picture will have, the same rule as psp_window_height, for the native resolution. */
+int psp_window_output_size(int *w, int *h) {
+    int ww = atomic_load(&g_win_w), wh = atomic_load(&g_win_h), dw = atomic_load(&g_desk_w), dh = atomic_load(&g_desk_h);
+    if ((on_gamescope() || atomic_load(&g_start_fs)) && dh > wh) { ww = dw; wh = dh; }
+    *w = ww; *h = wh;
+    return ww > 0 && wh > 0;
 }
 
 void psp_window_set_touch_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint32_t triggers) {
@@ -1153,6 +1174,7 @@ void psp_window_set_overlay(psp_overlay_fn fn) { (void)fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (void)h; return 0; }
 
 int psp_window_height(void) { return 0; }
+int psp_window_output_size(int *w, int *h) { *w = *h = 0; return 0; }
 int psp_window_pad_kind(void) { return 0; }
 void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }

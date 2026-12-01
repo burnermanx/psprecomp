@@ -525,6 +525,7 @@ static int dp_swapchain(void) {
                 for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
     }
+    g_dp_fifo = mode == VK_PRESENT_MODE_FIFO_KHR;
     const VkFlags need_use = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if ((caps.supportedUsageFlags & need_use) != need_use) {
         psp_report("vulkan: direct present: swapchain images cannot be a blit target and an attachment\n");
@@ -720,7 +721,8 @@ static int dp_overlay_rects(int (*out)[4]) {
     int n = psp_window_overlay_rects(r, 8), m = 0;
     if (n > 8) n = 8;
     for (int i = 0; i < n; i++) {
-        int x0 = r[i][0] * g_scale, y0 = r[i][1] * g_scale, x1 = r[i][2] * g_scale, y1 = r[i][3] * g_scale;
+        int x0 = (int)floorf((float)r[i][0] * g_fx), y0 = (int)floorf((float)r[i][1] * g_fy);
+        int x1 = (int)ceilf((float)r[i][2] * g_fx), y1 = (int)ceilf((float)r[i][3] * g_fy);
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
         if (x1 > VW) x1 = VW;
@@ -879,7 +881,7 @@ static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi) {
             last_tex = want_tex;
         }
         if (c->sc_x != last_sc[0] || c->sc_y != last_sc[1] || c->sc_w != last_sc[2] || c->sc_h != last_sc[3]) {
-            VkRect2D sc = { { c->sc_x * g_scale, c->sc_y * g_scale }, { (uint32_t)(c->sc_w * g_scale), (uint32_t)(c->sc_h * g_scale) } };
+            VkRect2D sc = vk_scale_rect(c->sc_x, c->sc_y, c->sc_w, c->sc_h);
             vkCmdSetScissor(cb, 0, 1, &sc);
             last_sc[0] = c->sc_x; last_sc[1] = c->sc_y; last_sc[2] = c->sc_w; last_sc[3] = c->sc_h;
         }
@@ -903,6 +905,7 @@ static int dp_present_locked(int refit, float phi) {
         if (dp_swapchain() != 0) return -1;
     }
     const uint64_t t0 = dp_us();
+    uint64_t t_present_done = 0;
     uint64_t waited = 0;
     const uint32_t f = g_dp_frame % DP_FRAMES;
 
@@ -982,6 +985,15 @@ static int dp_present_locked(int refit, float phi) {
         if (r == VK_ERROR_SURFACE_LOST_KHR) dp_free_swapchain(1);
         else if (r == VK_ERROR_OUT_OF_DATE_KHR) g_dp_need_new = 1;
         return -1;
+    }
+
+    if (extra) {
+        /* The phase at the moment the picture reaches the screen: on a FIFO swapchain the acquire returns when the
+         * screen has just taken the image before, so ours is shown one refresh later; on the others, now. */
+        const uint64_t shown_at = dp_us() + (g_dp_fifo && g_xj_hz > 0 ? 1000000u / (uint64_t)g_xj_hz : 0);
+        const uint64_t tp = __atomic_load_n(&g_xj_tpub_us, __ATOMIC_RELAXED);
+        phi = tp && shown_at > tp ? (float)(shown_at - tp) / 16683.0f : 0.f;
+        if (phi > 1.f) phi = 1.f;
     }
 
     /* Where the picture goes: the frame's aspect, whole multiples when the window is one. */
@@ -1142,7 +1154,8 @@ static int dp_present_locked(int refit, float phi) {
     if (xj_locked) pthread_mutex_unlock(&g_xj_m);     /* the publish may go on: the replay is queued before its copies */
     w0 = dp_us();
     r = vkQueuePresentKHR(g_queue, &pi);
-    waited += dp_us() - w0;
+    t_present_done = dp_us();
+    waited += t_present_done - w0;
     pthread_mutex_unlock(&g_q_lock);
     g_dp_frame++;
     g_presented_vb = g_front_vb;
@@ -1191,6 +1204,7 @@ static int dp_present_locked(int refit, float phi) {
     if (psp_perf_on) {
         if (did_extra) psp_perf_count(PSP_PERF_HFPS_EXTRAS);
         psp_perf_count(PSP_PERF_PRESENTS);
+        psp_perf_present_done(t_present_done);
         psp_perf_add(PSP_PERF_PRESENT_US, dp_us() - t0);
         if (did_extra) psp_perf_add(PSP_PERF_HFPS_US, dp_us() - t0);
         psp_perf_add(PSP_PERF_PRESENT_WAIT_US, waited);
@@ -1208,16 +1222,18 @@ int psp_render_direct_present(int refit) {
     return rc;
 }
 
-int psp_render_direct_present_extra(float phi) {
+int psp_render_direct_present_extra(uint64_t t_pub_us) {
     if (!__atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) || !g_xj_on) return -1;
+    __atomic_store_n(&g_xj_tpub_us, t_pub_us, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_dp_lock);
-    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(0, phi < 0.f ? 0.f : phi > 1.f ? 1.f : phi) : -1;
+    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(0, 0.f) : -1;
     pthread_mutex_unlock(&g_dp_lock);
     return rc;
 }
 
 int psp_render_hfps_ready(void) { return g_xj_on && __atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE); }
-void psp_render_hfps_rate(int hz) { __atomic_store_n(&g_xj_wanted, hz > 62, __ATOMIC_RELAXED); }
+void psp_render_hfps_rate(int hz) { __atomic_store_n(&g_xj_wanted, hz > 62, __ATOMIC_RELAXED); g_xj_hz = hz; }
+int psp_render_present_paces(void) { return g_dp_fifo; }
 
 /* The Android activity went to the background: its window is about to disappear, and the surface
  * with it. Give both up; the next presentation makes new ones. */

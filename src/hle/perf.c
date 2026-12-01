@@ -23,12 +23,21 @@ int psp_perf_on;
 static uint64_t g_ctr[PSP_PERF_N];
 static uint64_t g_frames, g_frame_dt_sum, g_frame_dt_max, g_frame_last_us;
 static uint64_t g_cb_gap_max, g_hold_max;
+static uint32_t g_pgap[48];     /* intervals between two presents (the present call's return), 1 ms buckets, last = more */
+static uint64_t g_pgap_last;
 static FILE *g_file;
 static pthread_t g_thr;
 static volatile int g_stop, g_started;
 
 void psp_perf_count(int which) {
     __atomic_fetch_add(&g_ctr[which], 1, __ATOMIC_RELAXED);
+}
+
+void psp_perf_present_done(uint64_t now_us) {
+    uint64_t last = __atomic_exchange_n(&g_pgap_last, now_us, __ATOMIC_RELAXED);
+    if (!last) return;
+    uint64_t b = (now_us - last) / 1000u;
+    __atomic_fetch_add(&g_pgap[b > 47 ? 47 : b], 1, __ATOMIC_RELAXED);
 }
 
 void psp_perf_add(int which, uint64_t n) {
@@ -141,6 +150,15 @@ static void report(int n, uint64_t dt_us) {
     #undef GA
     #undef GM
     emit_line(line);
+    {   /* the present-interval histogram of the second: "ms:count ..." (bucket = floor of the gap in ms) */
+        char h[600]; size_t o = (size_t)snprintf(h, sizeof h, "perf-gaps[%d]:", n);
+        for (int i = 0; i < 48 && o + 16 < sizeof h; i++) {
+            uint32_t c = __atomic_exchange_n(&g_pgap[i], 0, __ATOMIC_RELAXED);
+            if (c) o += (size_t)snprintf(h + o, sizeof h - o, " %d:%u", i, c);
+        }
+        snprintf(h + o, sizeof h - o, "\n");
+        emit_line(h);
+    }
     memcpy(snap, cur, sizeof snap);
     fr_snap = fr; sw_snap = sw; ab_snap = ab; au_snap = au;
 }

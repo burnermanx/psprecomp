@@ -741,20 +741,21 @@ void psp_preempt_point(void) {
 /* ---- long host work without the CPU -------------------------------------
  *
  * A firmware call that does long host work which touches no guest thread
- * state -- the GE running a display list, the renderer presenting -- lets the
+ * state -- the GE running a display list, the renderer presenting, a file
+ * read -- lets the
  * other guest threads run meanwhile, as the PSP's GE runs beside its CPU: on a
  * phone a title screen's lists took 50-60 ms, and with the CPU held the sound
  * threads starved and the music broke up. The caller stays inside its call
  * until the work is done and then takes the CPU back like any waiting thread.
  * The work must not read or write psp_cpu (another thread's registers are
  * there meanwhile) and must hold its own lock against the other callers (the
- * GE lock). Kept (returns 0) where a preemption would be: inside an interrupt
+ * GE lock, the IO lock). Kept (returns 0) where a preemption would be: inside an interrupt
  * handler, a callback or a nested host call, on the boot thread, and under
- * EMOTIONALSENSE_CLOCK=virtual. EMOTIONALSENSE_GE_UNLOCKED=0 turns it off. */
+ * EMOTIONALSENSE_CLOCK=virtual. EMOTIONALSENSE_HOST_WORK=0 turns it off. */
 int psp_threadman_host_work_begin(void) {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("EMOTIONALSENSE_GE_UNLOCKED");
+        const char *e = getenv("EMOTIONALSENSE_HOST_WORK");
         on = !g_clock_virtual && !(e && e[0] == '0');
     }
     psp_thread *t = g_tls_me;

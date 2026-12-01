@@ -12,6 +12,7 @@
 #include "psprecomp/hle.h"
 #include "psprecomp/log.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +70,11 @@ typedef struct {
 } io_dir;
 
 static io_file g_file[MAX_FILES];
+/* An open file's FILE and position. A read runs without the guest CPU (psp_threadman_host_work_begin: on
+ * a phone a song's data took up to 80 ms to read and the sound threads starved meanwhile), so another
+ * thread may reach the same file then; every use of h->f and h->lba holds this. Never held while waiting
+ * for the CPU, and nothing under it touches guest memory or registers. */
+static pthread_mutex_t g_io_m = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_async_res[MAX_FILES];
 static io_dir  g_dir[MAX_DIRS];
 static char    g_root[512];
@@ -263,10 +269,12 @@ static io_file *fd_arg(void) {
 static void hle_Close(void) {
     io_file *h = fd_arg();
     if (!h) { psp_ret(0x80020323); return; }
+    pthread_mutex_lock(&g_io_m);
     if (h->f) fclose(h->f);
     h->f = NULL;
     h->raw = 0;
     h->used = 0;
+    pthread_mutex_unlock(&g_io_m);
     psp_ret(0);
 }
 
@@ -312,7 +320,11 @@ static void hle_Read(void) {
     if (h->raw) {
         uint8_t *tmp = (uint8_t *)malloc(size);
         if (!tmp) { psp_ret(0x80020190); return; }
+        pthread_mutex_lock(&g_io_m);
+        const int tok = psp_threadman_host_work_begin();
         int got = raw_read(h, tmp, size);
+        pthread_mutex_unlock(&g_io_m);
+        psp_threadman_host_work_end(tok);
         for (int i = 0; i < got; i++) psp_write8(dst + (uint32_t)i, tmp[i]);
         free(tmp);
         g_bytes_read += (uint64_t)got;
@@ -326,8 +338,12 @@ static void hle_Read(void) {
     uint8_t *tmp = (uint8_t *)malloc(size);
     if (!tmp) { psp_ret(0x80020190); return; }
 
+    pthread_mutex_lock(&g_io_m);
+    const int tok = psp_threadman_host_work_begin();   /* the read is host work: the others run */
     long pos_before = trace_io() ? (long)io_tell(h->f) : 0;
     size_t got = fread(tmp, 1, size, h->f);
+    pthread_mutex_unlock(&g_io_m);
+    psp_threadman_host_work_end(tok);
     if (trace_io())
         psp_log("io: read fd %d at %ld size %u -> %zu\n", (int)psp_arg(0), pos_before, size, got);
     if (got && psp_mem_write_block(dst, tmp, (uint32_t)got) != 0) {
@@ -364,11 +380,13 @@ static void hle_Write(void) {
         const char *e = getenv("EMOTIONALSENSE_TRACE_SAVE");
         trace_save = e && e[0] && e[0] != '0';
     }
+    pthread_mutex_lock(&g_io_m);
     if (trace_save)
         psp_log("save: write vblank=%llu \"%s\" off=%ld size=%u ra=0x%08X\n",
                 (unsigned long long)psp_display_vblanks(), h->guest,
                 ftell(h->f), size, psp_cpu.r[PSP_REG_RA]);
     size_t put = fwrite(tmp, 1, size, h->f);
+    pthread_mutex_unlock(&g_io_m);
     free(tmp);
     psp_ret((uint32_t)put);
 }
@@ -383,19 +401,23 @@ static void hle_Lseek(void) {
     uint32_t whence = psp_arg(4);
     if (!h) { psp_ret(0x80020323); return; }
 
+    pthread_mutex_lock(&g_io_m);
     if (h->raw) {
         /* Raw device positions are in 2048-byte sectors. */
         if (whence == 0) h->lba = off;
         else if (whence == 1) h->lba += off;
-        psp_cpu.r[PSP_REG_V0] = (uint32_t)h->lba;
-        psp_cpu.r[PSP_REG_V1] = (uint32_t)(h->lba >> 32);
+        const uint64_t lba = h->lba;
+        pthread_mutex_unlock(&g_io_m);
+        psp_cpu.r[PSP_REG_V0] = (uint32_t)lba;
+        psp_cpu.r[PSP_REG_V1] = (uint32_t)(lba >> 32);
         return;
     }
 
     int w = (whence == 1) ? SEEK_CUR : (whence == 2) ? SEEK_END : SEEK_SET;
-    if (io_seek(h->f, (int64_t)off, w) != 0) { psp_ret(0xFFFFFFFFu); return; }
+    if (io_seek(h->f, (int64_t)off, w) != 0) { pthread_mutex_unlock(&g_io_m); psp_ret(0xFFFFFFFFu); return; }
 
     int64_t pos = io_tell(h->f);
+    pthread_mutex_unlock(&g_io_m);
     psp_cpu.r[PSP_REG_V0] = (uint32_t)pos;
     psp_cpu.r[PSP_REG_V1] = (uint32_t)(pos >> 32);
 }
@@ -652,7 +674,10 @@ static void hle_Ioctl(void) {
         uint64_t t0 = trace ? psp_clock_us() : 0;
         if (cmd == 0x01F100A6u && indata) {
             /* Seek to a 64-bit LBA (input is {u64 lba, u64 pad}). */
-            h->lba = (uint64_t)psp_read32(indata) | ((uint64_t)psp_read32(indata + 4) << 32);
+            const uint64_t lba = (uint64_t)psp_read32(indata) | ((uint64_t)psp_read32(indata + 4) << 32);
+            pthread_mutex_lock(&g_io_m);
+            h->lba = lba;
+            pthread_mutex_unlock(&g_io_m);
             psp_threadman_sleep_exact(UMD_SEEK_US);
             if (trace)
                 psp_log("io: ioctl raw seek lba=%llu dt=%llums\n",
@@ -669,7 +694,9 @@ static void hle_Ioctl(void) {
             uint8_t *tmp = (uint8_t *)malloc(bytes ? bytes : 1);
             if (!tmp) { psp_ret(0x80020190); return; }
             psp_threadman_sleep_exact(UMD_READ_US);
+            pthread_mutex_lock(&g_io_m);
             int got = raw_read(h, tmp, bytes);
+            pthread_mutex_unlock(&g_io_m);
             for (int i = 0; i < got; i++) psp_write8(outdata + (uint32_t)i, tmp[i]);
             free(tmp);
             if (trace)

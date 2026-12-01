@@ -935,13 +935,16 @@ static void run_list_unlocked_cpu(ge_queue *q) {
  * (the oldest unfinished list first; one stalled at its stall holds the later ones back, as on the
  * PSP). Building the next commands and translating the previous ones then run on two cores.
  * DrawSync, ListSync and the present (sceDisplaySetFrameBuf) wait for the GE to catch up with every
- * command it has (psp_ge_drain), with the guest CPU given away. The queue is under g_q_m; the GE state
+ * command it has (psp_ge_drain), with the guest CPU given away. A host turns it on with
+ * psp_ge_set_async(1) (the game does); a program that reads VRAM right after an enqueue without
+ * a sync -- the raster tests -- keeps the synchronous GE. The queue is under g_q_m; the GE state
  * and the renderer under the GE lock, as before. Off under EMOTIONALSENSE_CLOCK=virtual (the runs
  * must stay deterministic) and with EMOTIONALSENSE_GE_ASYNC=0: then every call runs its list itself. */
 static pthread_mutex_t g_q_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_q_work = PTHREAD_COND_INITIALIZER;   /* the GE thread: something changed */
 static pthread_cond_t  g_q_idle = PTHREAD_COND_INITIALIZER;   /* the GE caught up */
 static int      g_async = -1;
+static int      g_async_allowed;    /* the host asked for it (psp_ge_set_async); the library stays synchronous */
 static int      g_q_busy;           /* the GE may have commands to run (set by the callers, cleared by the GE) */
 static int64_t  g_q_seq = (int64_t)1 << 40, g_q_head_seq = ((int64_t)1 << 40) - 1;
 
@@ -982,7 +985,7 @@ static void *ge_thread(void *arg) {
 static int ge_async(void) {
     if (g_async < 0) {
         const char *e = getenv("EMOTIONALSENSE_GE_ASYNC");
-        g_async = !psp_threadman_clock_virtual() && !(e && e[0] == '0');
+        g_async = g_async_allowed && !psp_threadman_clock_virtual() && !(e && e[0] == '0');
         if (g_async) {
             pthread_t t;
             if (pthread_create(&t, NULL, ge_thread, NULL) == 0) pthread_detach(t);
@@ -1002,6 +1005,8 @@ static void ge_kick_locked(void) {
 static void ge_wait_idle_locked(void) {
     while (g_q_busy) pthread_cond_wait(&g_q_idle, &g_q_m);
 }
+
+void psp_ge_set_async(int allowed) { g_async_allowed = allowed != 0; }
 
 void psp_ge_drain(void) {
     if (g_async <= 0) return;

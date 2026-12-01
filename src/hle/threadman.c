@@ -197,11 +197,10 @@ typedef struct {
     int      used;
 } psp_callback;
 
-/* Variable-size pools (see the VPL section below) and the blocks handed out of
- * them. The blocks are tracked because FreeVpl has to give the right one back
- * and ReferVplStatus has to report a free size that is true. */
+/* Variable-size pools (see the VPL section below). Their blocks are user-memory
+ * blocks tagged with the pool (psp_sysmem_alloc_for), because FreeVpl has to give
+ * the right one back and ReferVplStatus has to report a free size that is true. */
 #define MAX_VPLS       64
-#define MAX_VPL_BLOCKS 65536
 
 typedef struct {
     uint32_t uid;
@@ -212,10 +211,6 @@ typedef struct {
     int      used;
 } psp_vpl;
 
-typedef struct {
-    uint32_t vpl, addr, size;
-    int      used;
-} psp_vpl_block;
 
 static psp_thread   g_thread[MAX_THREADS];
 static psp_sema     g_sema[MAX_SEMAS];
@@ -227,7 +222,6 @@ static uint64_t     g_cb_unresolved_logged;
 static uint64_t     g_cb_deliver_deferred;  /* passes that hit the per-tick ceiling */
 static int          g_cb_delivering;        /* re-entrance guard, see deliver_callbacks */
 static psp_vpl       g_vpl[MAX_VPLS];
-static psp_vpl_block g_vplblk[MAX_VPL_BLOCKS];
 static uint32_t     g_next_uid;
 static psp_thread  *g_current;      /* whose registers are in psp_cpu, or NULL */
 /* The host thread's own record. It has to be separate from g_current: the
@@ -431,6 +425,7 @@ static psp_thread      *g_baton_owner;     /* who holds the baton (NULL: unknown
 static uint64_t         g_owner_since_us;  /* when it took it (only kept while g_track_hold) */
 static int              g_track_hold;      /* preemption on, or the perf log on */
 static uint64_t         g_preempts, g_preempt_skips;
+static uint64_t         g_skip_intr, g_skip_cb, g_skip_call;   /* why a preemption point declined (perf log) */
 
 /* A waiter's priority for the purpose of preempting: the boot thread is the
  * host's loop, not a guest thread, and never triggers a preemption. */
@@ -689,10 +684,11 @@ static void hold_note_locked(uint64_t us) {
     const char *call = psp_hle_perf_cur(&in_call);
     char wb[16];
     if (best == 0x7fffffff) snprintf(wb, sizeof wb, "none"); else snprintf(wb, sizeof wb, "0x%x", (unsigned)best);
-    psp_perf_note("hold: %.1f ms by %s prio 0x%x vb %llu, let go in %s after %.1f ms in it, best waiter %s, preempt skips %llu\n",
+    psp_perf_note("hold: %.1f ms by %s prio 0x%x vb %llu, let go in %s after %.1f ms in it, best waiter %s, preempt skips %llu (intr %llu cb %llu call %llu)\n",
                   (double)us / 1000.0, o ? (o == &g_thread[MAX_THREADS - 1] ? "boot(host)" : o->name) : "?",
                   o ? (unsigned)o->priority : 0u, (unsigned long long)psp_display_vblanks(), call,
-                  (double)in_call / 1000.0, wb, (unsigned long long)g_preempt_skips);
+                  (double)in_call / 1000.0, wb, (unsigned long long)g_preempt_skips,
+                  (unsigned long long)g_skip_intr, (unsigned long long)g_skip_cb, (unsigned long long)g_skip_call);
 }
 
 /* The loop back-edge of generated code, with psp_preempt_req set. */
@@ -702,6 +698,9 @@ void psp_preempt_point(void) {
     if (!g_preempt_on || !t || g_tls_depth <= 0 || t == &g_thread[MAX_THREADS - 1]) return;
     if (g_tls_intr_depth > 0 || g_cb_delivering || psp_intr_delivering() || psp_host_call_depth() > 1) {
         g_preempt_skips++;
+        if (g_tls_intr_depth > 0 || psp_intr_delivering()) g_skip_intr++;
+        else if (g_cb_delivering) g_skip_cb++;
+        else g_skip_call++;
         return;
     }
     int depth = g_tls_depth;
@@ -846,7 +845,6 @@ void psp_threadman_reset(void) {
     g_cb_deliver_deferred = 0;
     g_cb_delivering = 0;
     memset(g_vpl, 0, sizeof g_vpl);
-    memset(g_vplblk, 0, sizeof g_vplblk);
     g_next_uid = UID_BASE;
     g_switches = 0;
     g_parks = 0;
@@ -1995,12 +1993,7 @@ static void hle_CreateVpl(void) {
 static void hle_DeleteVpl(void) {
     psp_vpl *v = find_vpl(psp_arg(0));
     if (!v) { psp_ret(SCE_KERNEL_ERROR_UNKNOWN_UID); return; }
-    for (int i = 0; i < MAX_VPL_BLOCKS; i++) {
-        if (g_vplblk[i].used && g_vplblk[i].vpl == v->uid) {
-            psp_sysmem_release(g_vplblk[i].addr);
-            g_vplblk[i].used = 0;
-        }
-    }
+    psp_sysmem_release_all_for(v->uid);
     v->used = 0;
     wake_waiters(W_VPL);
     psp_ret(SCE_KERNEL_ERROR_OK);
@@ -2010,16 +2003,12 @@ static void hle_FreeVpl(void) {
     /* (vplid, addr) */
     psp_vpl *v = find_vpl(psp_arg(0));
     if (!v) { psp_ret(SCE_KERNEL_ERROR_UNKNOWN_UID); return; }
-    uint32_t addr = psp_arg(1);
-    for (int i = 0; i < MAX_VPL_BLOCKS; i++) {
-        if (g_vplblk[i].used && g_vplblk[i].vpl == v->uid && g_vplblk[i].addr == addr) {
-            psp_sysmem_release(addr);
-            v->free_size += g_vplblk[i].size;
-            g_vplblk[i].used = 0;
-            wake_waiters(W_VPL);
-            psp_ret(SCE_KERNEL_ERROR_OK);
-            return;
-        }
+    const uint32_t size = psp_sysmem_release_for(psp_arg(1), v->uid);
+    if (size) {
+        v->free_size += size;
+        wake_waiters(W_VPL);
+        psp_ret(SCE_KERNEL_ERROR_OK);
+        return;
     }
     /* A block the pool never handed out. Saying so is better than a silent
      * success: the caller's next allocation would then be accounted wrongly. */
@@ -2062,30 +2051,20 @@ static uint32_t take_vpl_block(int blocking) {
         return SCE_KERNEL_ERROR_WAIT_TIMEOUT;   /* the try variant never blocks */
     }
 
-    uint32_t addr = psp_sysmem_alloc(size, 0);
+    static int dbg = -1, trace;
+    if (dbg < 0) { dbg = getenv("EMOTIONALSENSE_DEBUG_VPL") != NULL; trace = getenv("EMOTIONALSENSE_TRACE_VPL") != NULL; }
+    uint32_t addr = psp_sysmem_alloc_for(size, v->uid);
     if (!addr) {
-        if (getenv("EMOTIONALSENSE_DEBUG_VPL"))
+        if (dbg)
             psp_log("[VPL] TryAllocateVpl(uid=0x%X '%s', size=%u) SYSMEM FULL: free_size=%u pool_size=%u sysmem_free=%u\n",
                     v->uid, v->name, size, v->free_size, v->pool_size, psp_sysmem_free());
         return SCE_KERNEL_ERROR_NO_MEMORY;
     }
 
-    for (int i = 0; i < MAX_VPL_BLOCKS; i++) {
-        if (!g_vplblk[i].used) {
-            g_vplblk[i].vpl = v->uid;
-            g_vplblk[i].addr = addr;
-            g_vplblk[i].size = size;
-            g_vplblk[i].used = 1;
-            v->free_size -= size;
-            if (getenv("EMOTIONALSENSE_TRACE_VPL"))
-                psp_log("[VPL] uid=0x%X size=%u outp=%08X -> %08X\n",
-                        v->uid, size, outp, addr);
-            psp_write32(outp, addr);
-            return SCE_KERNEL_ERROR_OK;
-        }
-    }
-    psp_sysmem_release(addr);
-    return SCE_KERNEL_ERROR_NO_MEMORY;
+    v->free_size -= size;
+    if (trace) psp_log("[VPL] uid=0x%X size=%u outp=%08X -> %08X\n", v->uid, size, outp, addr);
+    psp_write32(outp, addr);
+    return SCE_KERNEL_ERROR_OK;
 }
 
 static void hle_AllocateVpl(void)    { psp_ret(take_vpl_block(1)); }

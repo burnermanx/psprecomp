@@ -32,17 +32,23 @@ typedef struct {
     uint32_t uid;
     uint32_t addr;
     uint32_t size;
+    uint32_t owner;        /* psp_sysmem_alloc_for: the pool the block belongs to (0: none) */
+    uint32_t req;          /* psp_sysmem_alloc_for: the size asked for, before rounding */
     char     name[32];
     int      used;
 } mem_block;
 
 static mem_block g_block[MAX_BLOCKS];
 static int       g_block_hi;
-/* The used blocks, by address: placement walks them once instead of rescanning the table for
- * every block in the way (a game that holds thousands of small blocks made each allocation cost
- * about 150 us, and 2.5 s of CPU in the first minute). Blocks never overlap. */
-static int       g_ord[MAX_BLOCKS];
+static int       g_slot_hint;      /* no free slot below this index */
+/* The used blocks, by address, as three parallel arrays: placement walks start and end addresses
+ * in order without touching the block table (a game that holds thousands of small blocks walks
+ * thousands of them per allocation, and the 48-byte records scattered over the table made each
+ * step a cache miss), and a release finds its block by binary search. Blocks never overlap. */
+static uint32_t  g_oaddr[MAX_BLOCKS], g_oend[MAX_BLOCKS];
+static int       g_oslot[MAX_BLOCKS];
 static int       g_ord_n;
+static uint32_t  g_used;           /* bytes in used blocks */
 static uint32_t  g_next_uid;
 static uint32_t  g_heap_lo, g_heap_hi;
 
@@ -55,7 +61,9 @@ static uint32_t  g_heap_lo, g_heap_hi;
 void psp_sysmem_reset(void) {
     memset(g_block, 0, sizeof g_block);
     g_block_hi = 0;
+    g_slot_hint = 0;
     g_ord_n = 0;
+    g_used = 0;
     g_next_uid = UID_BASE;
     g_heap_lo = DEFAULT_HEAP_LO;
     g_heap_hi = DEFAULT_HEAP_HI;
@@ -70,53 +78,69 @@ static mem_block *find_uid(uint32_t uid) {
 }
 
 static mem_block *alloc_slot(void) {
-    for (int i = 0; i < MAX_BLOCKS; i++) {
+    for (int i = g_slot_hint; i < MAX_BLOCKS; i++) {
         if (!g_block[i].used) {
             if (i + 1 > g_block_hi) g_block_hi = i + 1;
+            g_slot_hint = i + 1;
+            memset(&g_block[i], 0, sizeof g_block[i]);
             return &g_block[i];
         }
     }
     return NULL;
 }
 
-/* Index into g_ord of the first block whose address is >= addr. */
+/* Index into the address order of the first block whose address is >= addr. */
 static int ord_lower(uint32_t addr) {
     int lo = 0, hi = g_ord_n;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
-        if (g_block[g_ord[mid]].addr < addr) lo = mid + 1; else hi = mid;
+        if (g_oaddr[mid] < addr) lo = mid + 1; else hi = mid;
     }
     return lo;
 }
 
-/* Call once the block's address and size are set. */
+/* Call once the block's address and size are set; marks it used. */
 static void ord_insert(mem_block *b) {
-    int at = ord_lower(b->addr);
-    memmove(&g_ord[at + 1], &g_ord[at], (size_t)(g_ord_n - at) * sizeof g_ord[0]);
-    g_ord[at] = (int)(b - g_block);
+    int at = ord_lower(b->addr), n = g_ord_n - at;
+    memmove(&g_oaddr[at + 1], &g_oaddr[at], (size_t)n * sizeof g_oaddr[0]);
+    memmove(&g_oend[at + 1], &g_oend[at], (size_t)n * sizeof g_oend[0]);
+    memmove(&g_oslot[at + 1], &g_oslot[at], (size_t)n * sizeof g_oslot[0]);
+    g_oaddr[at] = b->addr;
+    g_oend[at] = b->addr + b->size;
+    g_oslot[at] = (int)(b - g_block);
     g_ord_n++;
+    g_used += b->size;
+    b->used = 1;
 }
 
-/* Call before the block is marked free. */
+/* Takes the block at address-order index `at` out and frees its slot. */
+static void ord_remove_at(int at) {
+    const int slot = g_oslot[at], n = g_ord_n - at - 1;
+    memmove(&g_oaddr[at], &g_oaddr[at + 1], (size_t)n * sizeof g_oaddr[0]);
+    memmove(&g_oend[at], &g_oend[at + 1], (size_t)n * sizeof g_oend[0]);
+    memmove(&g_oslot[at], &g_oslot[at + 1], (size_t)n * sizeof g_oslot[0]);
+    g_ord_n--;
+    g_used -= g_block[slot].size;
+    g_block[slot].used = 0;
+    if (slot < g_slot_hint) g_slot_hint = slot;
+}
+
+/* The address-order index of the used block that starts at addr, or -1. */
+static int ord_find(uint32_t addr) {
+    const int at = ord_lower(addr);
+    return at < g_ord_n && g_oaddr[at] == addr ? at : -1;
+}
+
 static void ord_remove(mem_block *b) {
-    const int slot = (int)(b - g_block);
-    for (int at = ord_lower(b->addr); at < g_ord_n; at++) {
-        if (g_ord[at] == slot) {
-            memmove(&g_ord[at], &g_ord[at + 1], (size_t)(g_ord_n - at - 1) * sizeof g_ord[0]);
-            g_ord_n--;
-            return;
-        }
-    }
+    const int at = ord_find(b->addr);
+    if (at >= 0) ord_remove_at(at);
 }
 
 /* Does [addr, addr+size) overlap anything already handed out? */
 static int overlaps(uint32_t addr, uint32_t size) {
-    for (int i = 0; i < g_block_hi; i++) {
-        if (!g_block[i].used) continue;
-        uint32_t b = g_block[i].addr, e = b + g_block[i].size;
-        if (addr < e && b < addr + size) return 1;
-    }
-    return 0;
+    const int at = ord_lower(addr);
+    if (at > 0 && g_oend[at - 1] > addr) return 1;
+    return at < g_ord_n && g_oaddr[at] < addr + size;
 }
 
 /* First fit walking up from the bottom of the heap: the lowest aligned address with room. One
@@ -125,9 +149,8 @@ static int overlaps(uint32_t addr, uint32_t size) {
 static uint32_t place_low(uint32_t size, uint32_t align) {
     uint32_t a = (g_heap_lo + align - 1) & ~(align - 1);
     if (a + size > g_heap_hi) return 0;
-    for (int k = ord_lower(0); k < g_ord_n; k++) {
-        const mem_block *m = &g_block[g_ord[k]];
-        uint32_t b = m->addr, e = b + m->size;
+    for (int k = 0; k < g_ord_n; k++) {
+        const uint32_t b = g_oaddr[k], e = g_oend[k];
         if (a < e && b < a + size) {
             a = (e + align - 1) & ~(align - 1);
             if (a + size > g_heap_hi) return 0;
@@ -144,8 +167,7 @@ static uint32_t place_high(uint32_t size, uint32_t align) {
     uint32_t a = (g_heap_hi - size) & ~(align - 1);
     if (a < g_heap_lo) return 0;
     for (int k = g_ord_n - 1; k >= 0; k--) {
-        const mem_block *m = &g_block[g_ord[k]];
-        uint32_t b = m->addr, e = b + m->size;
+        const uint32_t b = g_oaddr[k], e = g_oend[k];
         if (a < e && b < a + size) {
             if (b <= g_heap_lo || b < size) return 0;
             a = (b - size) & ~(align - 1);
@@ -157,14 +179,9 @@ static uint32_t place_high(uint32_t size, uint32_t align) {
     return a;
 }
 
-uint32_t psp_sysmem_free(void) {
-    uint32_t used = 0;
-    for (int i = 0; i < g_block_hi; i++)
-        if (g_block[i].used) used += g_block[i].size;
-    return (g_heap_hi - g_heap_lo) - used;
-}
+uint32_t psp_sysmem_free(void) { return (g_heap_hi - g_heap_lo) - g_used; }
 
-uint32_t psp_sysmem_alloc(uint32_t size, int from_high) {
+static uint32_t sysmem_alloc(uint32_t size, int from_high, uint32_t owner) {
     uint32_t align = from_high ? 0x100u : 0x10u;
     uint32_t rounded = (size + align - 1) & ~(align - 1);
     if (!rounded) rounded = align;
@@ -177,9 +194,10 @@ uint32_t psp_sysmem_alloc(uint32_t size, int from_high) {
     b->uid = g_next_uid++;
     b->addr = addr;
     b->size = rounded;
-    b->used = 1;
+    b->owner = owner;
+    b->req = size;
     ord_insert(b);
-    snprintf(b->name, sizeof b->name, "internal");
+    memcpy(b->name, "internal", sizeof "internal");
     /* Fresh memory reads as fresh. Games allocate a block, never initialise it,
      * and then release it; stale bytes from the previous owner look like a
      * pointer and crash them (DJMAX P3 releases an uninitialised VPL block). */
@@ -188,9 +206,27 @@ uint32_t psp_sysmem_alloc(uint32_t size, int from_high) {
     return addr;
 }
 
+uint32_t psp_sysmem_alloc(uint32_t size, int from_high) { return sysmem_alloc(size, from_high, 0); }
+
 void psp_sysmem_release(uint32_t addr) {
-    for (int i = 0; i < g_block_hi; i++)
-        if (g_block[i].used && g_block[i].addr == addr) { ord_remove(&g_block[i]); g_block[i].used = 0; return; }
+    const int at = ord_find(addr);
+    if (at >= 0) ord_remove_at(at);
+}
+
+uint32_t psp_sysmem_alloc_for(uint32_t size, uint32_t owner) { return sysmem_alloc(size, 0, owner); }
+
+uint32_t psp_sysmem_release_for(uint32_t addr, uint32_t owner) {
+    const int at = ord_find(addr);
+    if (at < 0 || !owner || g_block[g_oslot[at]].owner != owner) return 0;
+    const uint32_t req = g_block[g_oslot[at]].req;
+    ord_remove_at(at);
+    return req;
+}
+
+void psp_sysmem_release_all_for(uint32_t owner) {
+    if (!owner) return;
+    for (int at = g_ord_n - 1; at >= 0; at--)
+        if (g_block[g_oslot[at]].owner == owner) ord_remove_at(at);
 }
 
 /* ---- the calls ----------------------------------------------------------- */
@@ -240,7 +276,6 @@ static void hle_AllocPartitionMemory(void) {
     b->size = rounded;
     psp_log("AllocPartition -> uid 0x%X at 0x%08X size %u (ends 0x%08X)\n",
             b->uid, b->addr, b->size, b->addr + b->size);
-    b->used = 1;
     ord_insert(b);
     psp_str(name_ptr, b->name, sizeof b->name);
 
@@ -251,7 +286,6 @@ static void hle_FreePartitionMemory(void) {
     mem_block *b = find_uid(psp_arg(0));
     if (!b) { psp_ret(SCE_KERNEL_ERROR_UNKNOWN_UID); return; }
     ord_remove(b);
-    b->used = 0;
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 

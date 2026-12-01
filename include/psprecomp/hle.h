@@ -365,6 +365,12 @@ uint32_t psp_sysmem_free(void);
  * guest ever refers to them. */
 uint32_t psp_sysmem_alloc(uint32_t size, int from_high);
 void     psp_sysmem_release(uint32_t addr);
+/* Blocks of a pool (a VPL): low placement like psp_sysmem_alloc, tagged with the pool's id and the size
+ * asked for. release_for frees the block at addr only if that pool owns it and returns the size asked for
+ * (0: not one of its blocks); release_all_for frees every block of the pool. */
+uint32_t psp_sysmem_alloc_for(uint32_t size, uint32_t owner);
+uint32_t psp_sysmem_release_for(uint32_t addr, uint32_t owner);
+void     psp_sysmem_release_all_for(uint32_t owner);
 
 #ifdef __cplusplus
 }

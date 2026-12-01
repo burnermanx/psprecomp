@@ -516,6 +516,7 @@ int psp_render_bga_smooth = 0;
 int psp_render_tex_filter = -1;
 int psp_present_filter = 1;
 int psp_render_aa = 1;
+int psp_present_out_w, psp_present_out_h;
 
 #ifndef PSPRECOMP_VULKAN
 int psp_render_direct_wanted(void) { return 0; }

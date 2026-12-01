@@ -3408,25 +3408,33 @@ static int vk_frame(const uint32_t **px, int *w, int *h) {
     *px = g_fb_staging_ptr;
     *w = VW;
     *h = VH;
-    if (g_aa > 1) {
+    /* Reduce only while the result stays at least as large as the window picture (psp_present_out_*),
+     * so the window never has to enlarge a box-reduced frame (that was the blur of round 40). */
+    int a = g_aa;
+    if (psp_present_out_w > 0 && psp_present_out_h > 0) {
+        int tw = psp_present_out_w, th = psp_present_out_h;
+        if ((int64_t)th * VW < (int64_t)tw * VH) tw = (int)((int64_t)th * VW / VH);
+        while (a > 1 && VW / a < tw) a /= 2;
+    }
+    if (a > 1) {
         /* box filter, the same average the direct present's blits make. Two channels at a time in
          * 16-bit lanes (a sum of up to 16 samples of 255 fits), rows first so the loop vectorizes. */
-        const int ow = VW / g_aa, oh = VH / g_aa, sh = g_aa == 4 ? 4 : 2;
-        const uint32_t M = 0x00FF00FFu, rnd = (uint32_t)(g_aa * g_aa / 2) * 0x00010001u;
-        if (!g_aa_px) g_aa_px = (uint32_t *)malloc((size_t)ow * oh * 4u);
+        const int ow = VW / a, oh = VH / a, sh = a == 4 ? 4 : 2;
+        const uint32_t M = 0x00FF00FFu, rnd = (uint32_t)(a * a / 2) * 0x00010001u;
+        if (!g_aa_px) g_aa_px = (uint32_t *)malloc((size_t)(VW / 2) * (VH / 2) * 4u);
         static uint32_t *rs;
         if (!rs) rs = (uint32_t *)malloc((size_t)VW * 2u * sizeof *rs);
         if (!g_aa_px || !rs) return -1;
         uint32_t *ra = rs, *rb = rs + VW;
         for (int y = 0; y < oh; y++) {
             memset(rs, 0, (size_t)VW * 2u * sizeof *rs);
-            for (int j = 0; j < g_aa; j++) {
-                const uint32_t *row = (const uint32_t *)g_fb_staging_ptr + (size_t)(y * g_aa + j) * VW;
+            for (int j = 0; j < a; j++) {
+                const uint32_t *row = (const uint32_t *)g_fb_staging_ptr + (size_t)(y * a + j) * VW;
                 for (int x = 0; x < VW; x++) { ra[x] += row[x] & M; rb[x] += (row[x] >> 8) & M; }
             }
             for (int x = 0; x < ow; x++) {
                 uint32_t sa = 0, sb = 0;
-                for (int i = 0; i < g_aa; i++) { sa += ra[x * g_aa + i]; sb += rb[x * g_aa + i]; }
+                for (int i = 0; i < a; i++) { sa += ra[x * a + i]; sb += rb[x * a + i]; }
                 g_aa_px[(size_t)y * ow + x] = (((sa + rnd) >> sh) & M) | ((((sb + rnd) >> sh) & M) << 8);
             }
         }

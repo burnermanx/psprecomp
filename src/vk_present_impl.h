@@ -828,7 +828,9 @@ static int dp_present_locked(int refit) {
      * it needs at least 2x to be worth it, below that it is plain linear. */
     VkImage cur = g_front_img;
     int cw = fw, ch = fh;
-    for (int a = g_aa, n = 0; a > 1 && n < 2; a /= 2, n++) {
+    /* Box-filter halvings only while the half still covers the final rectangle (drawn size -> window
+     * rectangle without a later enlargement); the last step to the exact size is the final linear blit. */
+    for (int a = g_aa, n = 0; a > 1 && n < 2 && cw / 2 >= dw && ch / 2 >= dh; a /= 2, n++) {
         if (dp_scratch(n, fw / 2, fh / 2) != 0) break;
         dp_scr_blit(cb, cur, cw, ch, n, cw / 2, ch / 2, VK_FILTER_LINEAR);
         cur = g_dp_scr[n]; cw /= 2; ch /= 2;

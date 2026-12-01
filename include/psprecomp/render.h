@@ -154,6 +154,8 @@ extern int psp_present_filter;
  * this whole factor with a box filter (1 = off, 2, 4). The host sets psp_render_scale to
  * output scale x factor; the backend ignores a factor that does not divide the scale. */
 extern int psp_render_aa;
+/* The window picture size, set by the SDL window (0 = unknown): the copy path reduces the supersampled frame only down to it. */
+extern int psp_present_out_w, psp_present_out_h;
 
 /* Direct present (Vulkan backend; see window.h and docs/technical.md). `wanted`: the window should be
  * a Vulkan window (EMOTIONALSENSE_VK_PRESENT=direct|copy, default direct on Android). `live`: the

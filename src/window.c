@@ -432,6 +432,7 @@ static SDL_Texture *mk_tex(SDL_Renderer *ren, int w, int h, int access, int line
 static SDL_Texture *g_mid;
 static int g_mid_w, g_mid_h;
 static void show_frame(SDL_Renderer *ren, SDL_Texture *tex, int w, int h) {
+    SDL_GetRendererOutputSize(ren, &psp_present_out_w, &psp_present_out_h);
     if (psp_present_filter != 1) { SDL_RenderCopy(ren, tex, NULL, NULL); return; }
     int ow = 0, oh = 0;
     SDL_GetRendererOutputSize(ren, &ow, &oh);

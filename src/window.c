@@ -294,8 +294,8 @@ static atomic_int g_closed;
 static atomic_int g_ready;          /* 0 pending, 1 open, -1 failed */
 static int g_scale;
 static const char *g_title = "psprecomp";
-/* Max internal resolution is 4x (see psp_render_scale). */
-static uint32_t g_px[W * H * 16];
+/* Max internal resolution is 8x (see psp_render_scale); untouched pages cost nothing. */
+static uint32_t g_px[W * H * 64];
 static unsigned char *g_icon;
 static int g_icon_w, g_icon_h;
 
@@ -421,6 +421,37 @@ static void fit_scale(SDL_Renderer *ren, int w, int h) {
                                    ? SDL_TRUE : SDL_FALSE);
 }
 
+/* A texture whose scaling is nearest (0) or linear (1): SDL reads the hint when the texture is made. */
+static SDL_Texture *mk_tex(SDL_Renderer *ren, int w, int h, int access, int linear) {
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear ? "1" : "0");
+    return SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, access, w, h);
+}
+
+/* Shows the frame with --present-filter (round 40). sharp: nearest to a whole multiple of the frame
+ * (the middle texture, scaling linear), then linear to the final size; exact multiples stay nearest. */
+static SDL_Texture *g_mid;
+static int g_mid_w, g_mid_h;
+static void show_frame(SDL_Renderer *ren, SDL_Texture *tex, int w, int h) {
+    if (psp_present_filter != 1) { SDL_RenderCopy(ren, tex, NULL, NULL); return; }
+    int ow = 0, oh = 0;
+    SDL_GetRendererOutputSize(ren, &ow, &oh);
+    if (ow <= 0 || oh <= 0 || (ow % w == 0 && oh % h == 0)) { SDL_RenderCopy(ren, tex, NULL, NULL); return; }
+    const int kw = (ow + w - 1) / w, kh = (oh + h - 1) / h, kk = kw < kh ? kw : kh;
+    const int k = kk >= 2 ? kk : 1;
+    if (!g_mid || g_mid_w != w * k || g_mid_h != h * k) {
+        if (g_mid) SDL_DestroyTexture(g_mid);
+        g_mid = mk_tex(ren, w * k, h * k, SDL_TEXTUREACCESS_TARGET, 1);
+        g_mid_w = w * k; g_mid_h = h * k;
+    }
+    if (!g_mid) { SDL_RenderCopy(ren, tex, NULL, NULL); return; }
+    SDL_RenderSetLogicalSize(ren, 0, 0);
+    SDL_SetRenderTarget(ren, g_mid);
+    SDL_RenderCopy(ren, tex, NULL, NULL);
+    SDL_SetRenderTarget(ren, NULL);
+    SDL_RenderSetLogicalSize(ren, w, h);
+    SDL_RenderCopy(ren, g_mid, NULL, NULL);
+}
+
 static SDL_Window *g_win;
 static FILE *g_trace;
 static atomic_int g_present_state;  /* 0 starting, 1 running, -1 failed */
@@ -492,15 +523,14 @@ static int present_main(void *arg) {
     if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
     int tex_w = W, tex_h = H;
     psp_display_size(&tex_w, &tex_h);
-    SDL_Texture *tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
-                                               SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h) : NULL;
+    /* nearest unless the filter is linear (sharp makes its own linear middle texture) */
+    SDL_Texture *tex = ren ? mk_tex(ren, tex_w, tex_h, SDL_TEXTUREACCESS_STREAMING, psp_present_filter == 2) : NULL;
     if (!tex) {
         psp_log("psprecomp: cannot open a window: %s\n", SDL_GetError());
         if (g_vk_window) atomic_store(&g_closed, 1);     /* the window was already reported open */
         else atomic_store(&g_present_state, -1);
         return 1;
     }
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");          /* nearest: crisp pixels */
     SDL_RenderSetLogicalSize(ren, tex_w, tex_h);               /* keep the aspect, black bars */
     fit_scale(ren, tex_w, tex_h);
     atomic_store(&g_present_state, 1);
@@ -533,8 +563,7 @@ static int present_main(void *arg) {
             psp_display_size(&fw, &fh);
             if (fw != tex_w || fh != tex_h) {
                 /* The frame size only changes when --internal-scale does. */
-                SDL_Texture *nt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
-                                                    SDL_TEXTUREACCESS_STREAMING, fw, fh);
+                SDL_Texture *nt = mk_tex(ren, fw, fh, SDL_TEXTUREACCESS_STREAMING, psp_present_filter == 2);
                 if (nt) {
                     SDL_DestroyTexture(tex);
                     tex = nt;
@@ -598,7 +627,7 @@ static int present_main(void *arg) {
                 }
             }
             SDL_UpdateTexture(tex, NULL, src, tex_w * 4);   /* 0xAABBGGRR == ABGR8888 */
-            SDL_RenderCopy(ren, tex, NULL, NULL);
+            show_frame(ren, tex, tex_w, tex_h);
             uint64_t t_before = tp ? psp_host_mono_us() : 0;
             SDL_RenderPresent(ren);
             if (tp && fresh) {
@@ -614,6 +643,8 @@ static int present_main(void *arg) {
          * g_refit or g_closed (psp_display_wake); the timeout is only a safety net. */
         psp_display_wait_snapshot(snap_seq, 100);
     }
+    if (g_mid) SDL_DestroyTexture(g_mid);
+    g_mid = NULL;
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     return 0;

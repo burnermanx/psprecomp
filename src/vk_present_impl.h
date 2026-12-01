@@ -233,8 +233,55 @@ static void dp_idle(void) {
     pthread_mutex_unlock(&g_q_lock);
 }
 
+/* Scratch images for the final filter (round 40): the box-filter halvings of the supersampled frame
+ * (0, 1) and the whole-number prescale of the sharp filter (2). Made when first needed, for this
+ * swapchain's size, and dropped with it. */
+static VkImage        g_dp_scr[3];
+static VkDeviceMemory g_dp_scr_mem[3];
+static VkImageView    g_dp_scr_view[3];
+static int            g_dp_scr_w[3], g_dp_scr_h[3];
+
+static int dp_scratch(int i, int w, int h) {
+    if (g_dp_scr[i] && g_dp_scr_w[i] >= w && g_dp_scr_h[i] >= h) return 0;
+    if (g_dp_scr[i]) return -1;              /* sizes are fixed per swapchain: never grows */
+    if (create_image((uint32_t)w, (uint32_t)h, VK_FORMAT_R8G8B8A8_UNORM,
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &g_dp_scr[i], &g_dp_scr_mem[i], &g_dp_scr_view[i]) != 0) {
+        g_dp_scr[i] = NULL;
+        return -1;
+    }
+    g_dp_scr_w[i] = w; g_dp_scr_h[i] = h;
+    return 0;
+}
+
+static void dp_free_scratch(void) {
+    for (int i = 0; i < 3; i++) {
+        if (!g_dp_scr[i]) continue;
+        vkDestroyImageView(g_dev, g_dp_scr_view[i], NULL);
+        vkDestroyImage(g_dev, g_dp_scr[i], NULL);
+        vkFreeMemory(g_dev, g_dp_scr_mem[i], NULL);
+        g_dp_scr[i] = NULL;
+    }
+}
+
+/* One blit of the chain: src (transfer-src layout) region -> scratch i region, left in transfer-src layout. */
+static void dp_scr_blit(VkCommandBuffer cb, VkImage src, int sw, int sh, int i, int w, int h, VkFilter f) {
+    dp_barrier(cb, g_dp_scr[i], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit b = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { sw, sh, 1 } },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { 0, 0, 0 }, { w, h, 1 } }
+    };
+    vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_dp_scr[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &b, f);
+    dp_barrier(cb, g_dp_scr[i], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+}
+
 static void dp_free_swapchain(int drop_surface) {
     if (g_dp_sc || g_dp_nimg) dp_idle();
+    dp_free_scratch();
     for (uint32_t i = 0; i < g_dp_nimg; i++) {
         if (g_dp_fbo[i]) vkDestroyFramebuffer(g_dev, g_dp_fbo[i], NULL);
         if (g_dp_view[i]) vkDestroyImageView(g_dev, g_dp_view[i], NULL);
@@ -776,14 +823,35 @@ static int dp_present_locked(int refit) {
         dp_barrier(cb, si, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
+    /* The chain: box-filter halvings for the supersampling (a 2:1 linear blit is exactly a 2x2 box),
+     * then the final filter. sharp = whole-number nearest prescale, then linear to the final size;
+     * it needs at least 2x to be worth it, below that it is plain linear. */
+    VkImage cur = g_front_img;
+    int cw = fw, ch = fh;
+    for (int a = g_aa, n = 0; a > 1 && n < 2; a /= 2, n++) {
+        if (dp_scratch(n, fw / 2, fh / 2) != 0) break;
+        dp_scr_blit(cb, cur, cw, ch, n, cw / 2, ch / 2, VK_FILTER_LINEAR);
+        cur = g_dp_scr[n]; cw /= 2; ch /= 2;
+    }
+    VkFilter ff = psp_present_filter == 0 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    if (psp_present_filter == 1) {
+        if (dw % cw == 0 && dh % ch == 0) ff = VK_FILTER_NEAREST;
+        else if (dw >= 2 * cw && dh >= 2 * ch) {
+            const int k = (dw + cw - 1) / cw > (dh + ch - 1) / ch ? (dw + cw - 1) / cw : (dh + ch - 1) / ch;
+            if (dp_scratch(2, ew * 3 / 2 + 1, eh * 3 / 2 + 1) == 0) {
+                dp_scr_blit(cb, cur, cw, ch, 2, cw * k, ch * k, VK_FILTER_NEAREST);
+                cur = g_dp_scr[2]; cw *= k; ch *= k;
+            }
+        }
+    }
     VkImageBlit blit = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .srcOffsets = { { 0, 0, 0 }, { fw, fh, 1 } },
+        .srcOffsets = { { 0, 0, 0 }, { cw, ch, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .dstOffsets = { { dx, dy, 0 }, { dx + dw, dy + dh, 1 } }
     };
-    vkCmdBlitImage(cb, g_front_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   1, &blit, VK_FILTER_NEAREST);
+    vkCmdBlitImage(cb, cur, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, ff);
     if (pts) ts_write(cb, g_dp_ts[f], 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     if (ov_on) {
         dp_barrier(cb, si, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,

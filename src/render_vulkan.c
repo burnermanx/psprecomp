@@ -41,6 +41,8 @@
  * scissor is multiplied by N on the way in. Geometry is re-rasterized at that
  * size, which is the whole point; a 1x image blown up would not be. */
 static int g_scale = 1;
+static int g_aa = 1;                 /* supersampling factor: shown reduced by this much (psp_render_aa) */
+static uint32_t *g_aa_px;            /* the reduced frame, for the copy path and captures */
 #define VW (FB_W * g_scale)
 #define VH (FB_H * g_scale)
 
@@ -2347,7 +2349,8 @@ VkPhysicalDeviceProperties chosen_props;
     }
 
     /* Attachments */
-    g_scale = psp_render_scale < 1 ? 1 : psp_render_scale > 4 ? 4 : psp_render_scale;
+    g_scale = psp_render_scale < 1 ? 1 : psp_render_scale > 8 ? 8 : psp_render_scale;
+    g_aa = (psp_render_aa == 2 || psp_render_aa == 4) && g_scale % psp_render_aa == 0 ? psp_render_aa : 1;
     /* Before the first frame: a decode in the middle of a song starves the
      * audio ring, which is measured, not theoretical. */
     pack_scan();
@@ -3405,6 +3408,30 @@ static int vk_frame(const uint32_t **px, int *w, int *h) {
     *px = g_fb_staging_ptr;
     *w = VW;
     *h = VH;
+    if (g_aa > 1) {
+        /* box filter, the same average the direct present's blits make. Two channels at a time in
+         * 16-bit lanes (a sum of up to 16 samples of 255 fits), rows first so the loop vectorizes. */
+        const int ow = VW / g_aa, oh = VH / g_aa, sh = g_aa == 4 ? 4 : 2;
+        const uint32_t M = 0x00FF00FFu, rnd = (uint32_t)(g_aa * g_aa / 2) * 0x00010001u;
+        if (!g_aa_px) g_aa_px = (uint32_t *)malloc((size_t)ow * oh * 4u);
+        static uint32_t *rs;
+        if (!rs) rs = (uint32_t *)malloc((size_t)VW * 2u * sizeof *rs);
+        if (!g_aa_px || !rs) return -1;
+        uint32_t *ra = rs, *rb = rs + VW;
+        for (int y = 0; y < oh; y++) {
+            memset(rs, 0, (size_t)VW * 2u * sizeof *rs);
+            for (int j = 0; j < g_aa; j++) {
+                const uint32_t *row = (const uint32_t *)g_fb_staging_ptr + (size_t)(y * g_aa + j) * VW;
+                for (int x = 0; x < VW; x++) { ra[x] += row[x] & M; rb[x] += (row[x] >> 8) & M; }
+            }
+            for (int x = 0; x < ow; x++) {
+                uint32_t sa = 0, sb = 0;
+                for (int i = 0; i < g_aa; i++) { sa += ra[x * g_aa + i]; sb += rb[x * g_aa + i]; }
+                g_aa_px[(size_t)y * ow + x] = (((sa + rnd) >> sh) & M) | ((((sb + rnd) >> sh) & M) << 8);
+            }
+        }
+        *px = g_aa_px; *w = ow; *h = oh;
+    }
     return 0;
 }
 

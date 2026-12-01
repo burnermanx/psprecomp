@@ -118,7 +118,7 @@ typedef struct {
     int (*frame)(const uint32_t **px, int *w, int *h);
 } psp_render_backend;
 
-/* Internal resolution multiplier, 1..4. Set before the first draw; the
+/* Internal resolution multiplier, 1..8. Set before the first draw; the
  * software renderer ignores it and stays at 1x, because it is the oracle the
  * others are checked against. */
 extern int psp_render_scale;
@@ -144,6 +144,16 @@ extern int psp_render_bga_smooth;
 /* --tex-filter: -1 keeps the game's TEXFILTER bit, 0 forces nearest, 1 forces
  * bilinear. For comparing the two, and for looking for seams at 2x and up. */
 extern int psp_render_tex_filter;
+
+/* Final picture filter, from the frame to the window (round 40): 0 nearest, 1 sharp (whole-number
+ * nearest prescale, then linear to the final size: crisp pixels without uneven columns), 2 linear.
+ * Default 1. Vulkan direct present and the SDL copy path both honour it. */
+extern int psp_present_filter;
+
+/* Anti-aliasing by supersampling: the frame is drawn at psp_render_scale and shown reduced by
+ * this whole factor with a box filter (1 = off, 2, 4). The host sets psp_render_scale to
+ * output scale x factor; the backend ignores a factor that does not divide the scale. */
+extern int psp_render_aa;
 
 /* Direct present (Vulkan backend; see window.h and docs/technical.md). `wanted`: the window should be
  * a Vulkan window (EMOTIONALSENSE_VK_PRESENT=direct|copy, default direct on Android). `live`: the

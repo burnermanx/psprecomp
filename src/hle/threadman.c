@@ -446,8 +446,15 @@ static void baton_owner_set_locked(void) {
 
 /* g_baton_m held. The baton is free: tell the one thread that will take it,
  * and the parkers that may now be able to run. */
+static void hold_note_locked(uint64_t us);
+static uint64_t g_hold_note_us = 30000;   /* EMOTIONALSENSE_HOLD_NOTE_MS */
+
 static void baton_free_locked(void) {
-    if (psp_perf_on && g_baton_owned) psp_perf_hold(host_deadline_us() - g_owner_since_us);
+    if (psp_perf_on && g_baton_owned) {
+        const uint64_t us = host_deadline_us() - g_owner_since_us;
+        psp_perf_hold(us);
+        if (us >= g_hold_note_us) hold_note_locked(us);
+    }
     g_baton_owned = 0;
     if (g_baton_targeted) {
         if (g_acq_sleepers) host_cond_signal(&g_baton_cv);
@@ -663,6 +670,31 @@ static int better_waiter_locked(const psp_thread *me) {
     return 0;
 }
 
+/* Perf log: a hold of the baton long enough to starve the sound threads (70 ms of audio ring). Who held it,
+ * the firmware call it let go in and how long of the hold was spent inside that call (host code: no loop
+ * back-edge of the game to preempt at), and the best priority waiting for the CPU at that moment. The
+ * caller is the owner (baton_free_locked runs on the thread that lets go). Capped at 500 lines; the
+ * threshold is EMOTIONALSENSE_HOLD_NOTE_MS (default 30). */
+static void hold_note_locked(uint64_t us) {
+    static int lines;
+    if (lines >= 500) return;
+    lines++;
+    const psp_thread *o = g_baton_owner;
+    int best = 0x7fffffff;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        const psp_thread *w = &g_thread[i];
+        if (w->used && w != o && (w->wants_cpu || w->cpu_pending) && waiter_prio(w) < best) best = waiter_prio(w);
+    }
+    uint64_t in_call = 0;
+    const char *call = psp_hle_perf_cur(&in_call);
+    char wb[16];
+    if (best == 0x7fffffff) snprintf(wb, sizeof wb, "none"); else snprintf(wb, sizeof wb, "0x%x", (unsigned)best);
+    psp_perf_note("hold: %.1f ms by %s prio 0x%x vb %llu, let go in %s after %.1f ms in it, best waiter %s, preempt skips %llu\n",
+                  (double)us / 1000.0, o ? (o == &g_thread[MAX_THREADS - 1] ? "boot(host)" : o->name) : "?",
+                  o ? (unsigned)o->priority : 0u, (unsigned long long)psp_display_vblanks(), call,
+                  (double)in_call / 1000.0, wb, (unsigned long long)g_preempt_skips);
+}
+
 /* The loop back-edge of generated code, with psp_preempt_req set. */
 void psp_preempt_point(void) {
     __atomic_store_n(&psp_preempt_req, 0, __ATOMIC_RELAXED);
@@ -870,6 +902,8 @@ void psp_threadman_init(void) {
         g_preempt_on = !g_clock_virtual && !(pe && pe[0] == '0');
         const char *pu = getenv("EMOTIONALSENSE_PREEMPT_US");
         if (pu && *pu) { long n = atol(pu); if (n >= 200 && n <= 100000) g_preempt_us = (uint64_t)n; }
+        const char *hn = getenv("EMOTIONALSENSE_HOLD_NOTE_MS");
+        if (hn && *hn) { long n = atol(hn); if (n >= 1 && n <= 10000) g_hold_note_us = (uint64_t)n * 1000u; }
         g_track_hold = 1;   /* one clock read per acquisition; the perf log may start later */
     }
 #endif

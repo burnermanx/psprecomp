@@ -28,12 +28,21 @@ static uint64_t      g_calls[HLE_MAX];      /* per registered entry */
 /* Performance log: the firmware call the running host thread is inside, so a
  * park (a CPU handover) can be charged to it. Slot HLE_MAX is "no call". */
 static __thread int  g_perf_cur = HLE_MAX;
+static __thread uint64_t g_perf_cur_since;   /* when the thread entered g_perf_cur (perf log on) */
 static uint64_t      g_perf_sw[HLE_MAX + 1], g_perf_to[HLE_MAX + 1];
 static uint64_t      g_perf_snap[HLE_MAX + 1], g_perf_snap_to[HLE_MAX + 1];
 
 void psp_hle_perf_note(int kind) {
     uint64_t *a = kind ? g_perf_to : g_perf_sw;
     __atomic_fetch_add(&a[g_perf_cur], 1, __ATOMIC_RELAXED);
+}
+
+/* The firmware call this host thread is inside ("-" for none) and, through *us, how long it has been in it
+ * (perf log on). For the perf log's long-hold lines. */
+const char *psp_hle_perf_cur(uint64_t *us) {
+    if (g_perf_cur == HLE_MAX) { *us = 0; return "-"; }
+    *us = g_perf_cur_since ? host_clock_us() - g_perf_cur_since : 0;
+    return g_entry[g_perf_cur].name ? g_entry[g_perf_cur].name : "?";
 }
 
 /* "name=switches/timeouts ..." for the n calls with most switches (since the last
@@ -227,9 +236,12 @@ void psp_hle_call(uint32_t nid) {
                         psp_cpu.r[PSP_REG_A2], psp_cpu.r[PSP_REG_A3],
                         psp_cpu.r[PSP_REG_RA], (unsigned long long)trace_now_us());
             int perf_prev = g_perf_cur;
+            uint64_t perf_prev_since = g_perf_cur_since;
             g_perf_cur = i;
+            if (psp_perf_on) g_perf_cur_since = host_clock_us();
             g_fn[i]();
             g_perf_cur = perf_prev;
+            g_perf_cur_since = perf_prev_since;
             if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name);
             return;
         }

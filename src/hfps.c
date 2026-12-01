@@ -1,6 +1,7 @@
 /* See include/psprecomp/hfps.h. */
 #include "psprecomp/hfps.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MAX_STEP   64.0f      /* a unit that jumped further than this is a new thing, not a mover */
@@ -25,7 +26,7 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
     /* shortcut: fixed scratch, one planner at a time (the guest thread, under the journal lock) */
     static int16_t head[HASH_SIZE], next[MAX_UNITS];
     static uint8_t claimed[MAX_UNITS];
-    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; }
+    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; }
     const int lane_on = mo && mo->active && mo->vy > 0.05f;
     if (!prev || nprev <= 0 || (!lane_on && !generic)) return 0;
     if (nprev > MAX_UNITS) return 0;
@@ -79,4 +80,56 @@ void hfps_shift(const hfps_unit *u, const hfps_motion *mo, float phi, float out[
         const float cy = 0.5f * (u->y0 + u->y1), room = mo->line_y - cy;
         if (room >= 0 && out[1] > room) out[1] = room;
     }
+}
+
+#define FX_MIN_STEP 1.5f         /* below this and no colour step: the game's own 1 px bobbing, not an animation */
+#define FX_MIN_COL  12           /* ... a colour channel step under this likewise */
+#define FX_MAX_STEP 48.0f        /* a sprite that moved or grew by more than this in a vblank is a new thing */
+typedef struct { uint64_t k; int i; } fx_ent;
+static int fx_cmp(const void *a, const void *b) {
+    const fx_ent *x = a, *y = b;
+    return x->k < y->k ? -1 : x->k > y->k ? 1 : x->i - y->i;
+}
+
+int hfps_effects(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev,
+                 const hfps_vtx *vcur, const hfps_vtx *vprev) {
+    /* shortcut: fixed scratch, same single-planner rule as hfps_plan */
+    static fx_ent ec[MAX_UNITS], ep[MAX_UNITS];
+    for (int i = 0; i < ncur; i++) cur[i].eff = 0;
+    if (!prev || nprev <= 0 || nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
+    int nc = 0, np = 0, n = 0;
+    for (int i = 0; i < ncur; i++)
+        if (!cur[i].lane && cur[i].sx == 0.f && cur[i].sy == 0.f && cur[i].ekey) ec[nc++] = (fx_ent){ cur[i].ekey, i };
+    for (int i = 0; i < nprev; i++)
+        if (!prev[i].lane && prev[i].ekey) ep[np++] = (fx_ent){ prev[i].ekey, i };
+    qsort(ec, (size_t)nc, sizeof *ec, fx_cmp);
+    qsort(ep, (size_t)np, sizeof *ep, fx_cmp);
+    int a = 0, b = 0;
+    while (a < nc && b < np) {
+        if (ec[a].k < ep[b].k) { a++; continue; }
+        if (ec[a].k > ep[b].k) { b++; continue; }
+        int ea = a, eb = b;
+        while (ea < nc && ec[ea].k == ec[a].k) ea++;
+        while (eb < np && ep[eb].k == ep[b].k) eb++;
+        if (ea - a == eb - b) {
+            for (int t = 0; t < ea - a; t++) {
+                hfps_unit *u = &cur[ec[a + t].i];
+                const hfps_unit *p = &prev[ep[b + t].i];
+                if (u->count != p->count) continue;
+                int diff = 0, far = 0, cdiff = 0;
+                for (uint32_t k = 0; k < u->count; k++) {
+                    const hfps_vtx *c = &vcur[u->first + k], *o = &vprev[p->first + k];
+                    if (absf(c->x - o->x) > FX_MAX_STEP || absf(c->y - o->y) > FX_MAX_STEP) far = 1;
+                    if (absf(c->x - o->x) >= FX_MIN_STEP || absf(c->y - o->y) >= FX_MIN_STEP) diff = 1;
+                    for (int sft = 0; sft < 32; sft += 8) {
+                        const int d = (int)((c->rgba >> sft) & 0xFF) - (int)((o->rgba >> sft) & 0xFF);
+                        if (d >= FX_MIN_COL || -d >= FX_MIN_COL) cdiff = 1;
+                    }
+                }
+                if ((diff || cdiff) && !far) { u->eff = 1; u->pfirst = p->first; n++; }
+            }
+        }
+        a = ea; b = eb;
+    }
+    return n;
 }

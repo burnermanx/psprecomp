@@ -39,6 +39,24 @@ int main(void) {
     /* a jump is not a mover */
     hfps_unit j0[1] = { mk(9, 0, 0, 10, 10) }, j1[1] = { mk(9, 300, 0, 10, 10) };
     REQUIRE(hfps_plan(j1, 1, j0, 1, &none, 1) == 0 && !j1[0].has_d);
+    /* effects: the same sprite (same ekey) that grew and faded is one; a still one, a 1 px bob, a flipbook (other ekey) and a
+     * key whose count changed are not */
+    hfps_vtx pv[8] = { 0 }, cv[8] = { 0 };
+    hfps_unit pu[4] = { 0 }, cu[4] = { 0 };
+    for (int i = 0; i < 4; i++) {
+        pu[i].first = cu[i].first = (uint32_t)(i * 2); pu[i].count = cu[i].count = 2;
+        pu[i].ekey = cu[i].ekey = 100 + (uint64_t)i;
+        pv[i * 2].x = cv[i * 2].x = 10.f * (float)i; pv[i * 2 + 1].x = cv[i * 2 + 1].x = 10.f * (float)i + 16.f;
+        pv[i * 2].rgba = pv[i * 2 + 1].rgba = cv[i * 2].rgba = cv[i * 2 + 1].rgba = 0xFFFFFFFFu;
+    }
+    cv[1].x += 8.f; cv[0].rgba = cv[1].rgba = 0x80FFFFFFu;     /* unit 0: wider and half transparent */
+    cv[2].y += 1.f; cv[3].y += 1.f;                            /* unit 1: 1 px bob */
+    cu[2].ekey = 999;                                          /* unit 2: another texture region now */
+    /* unit 3 unchanged */
+    REQUIRE(hfps_effects(cu, 4, pu, 4, cv, pv) == 1);
+    REQUIRE(cu[0].eff && cu[0].pfirst == 0 && !cu[1].eff && !cu[2].eff && !cu[3].eff);
+    cu[3].ekey = cu[2].ekey = cu[1].ekey = cu[0].ekey;         /* four of a key now, one before: count differs, nothing matched */
+    REQUIRE(hfps_effects(cu, 4, pu, 4, cv, pv) == 0);
     puts("hfps: ok");
     return 0;
 }

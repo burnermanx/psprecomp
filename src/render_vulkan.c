@@ -272,6 +272,8 @@ typedef struct {
 } xj_cmd;
 typedef struct {
     vk_vertex *v;  uint32_t nv;
+    vk_vertex *pv;                  /* effect units: the same vertices in the frame before (indexed like v) */
+    int nfx;                        /* effect units (interpolated) */
     xj_cmd *c;     int nc;
     hfps_unit *u;  int nu;
     int overflow;
@@ -280,6 +282,7 @@ typedef struct {
     int nmov;
     hfps_motion mo;
     uint64_t t_pub_us;
+    uint64_t vb;                    /* the guest vblank it was published at */
 } xj_t;
 static xj_t            g_xj[2];
 static int             g_xj_r;             /* the journal being recorded; the other is the presentable one */
@@ -290,7 +293,8 @@ static uint64_t        g_xj_tpub_us;       /* when the frame the extras are draw
 static int             g_dp_fifo;          /* the swapchain is FIFO: the present call itself paces the presenter */
 static uint64_t        g_xj_serial;
 static uint64_t        g_xj_pub_id;        /* the presentable journal's id (0: none), the pin test */
-static int             g_xj_ready;         /* the presentable journal has movers (read by the presenter) */
+static int             g_xj_ready;         /* the presentable journal has movers or effects (read by the presenter) */
+static int             g_xj_fx_ready;      /* ... and effects: the real frame is drawn from the journal too (delayed one frame) */
 static int             g_xj_generic;       /* psp_render_high_fps == 2 */
 static pthread_mutex_t g_xj_m = PTHREAD_MUTEX_INITIALIZER;   /* the journals and the base images: publish against presenter */
 static psp_hfps_motion_fn g_xj_motion_fn;
@@ -3311,9 +3315,13 @@ static void xj_record(const vk_draw_cmd *c) {
                      (uint64_t)(uint32_t)c->pc.tex_w * 31u + (uint64_t)(uint32_t)c->pc.tex_h;
     for (uint32_t o = 0; o < n && j->nu < XJ_MAX_UNITS; o += chunk) {
         const uint32_t cnt = chunk < n - o ? chunk : n - o;
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
         for (uint32_t i = 0; i < cnt; i++) {
             const vk_vertex *v = &dst[o + i];
+            if (v->u < u0) u0 = v->u;
+            if (v->u > u1) u1 = v->u;
+            if (v->v < v0) v0 = v->v;
+            if (v->v > v1) v1 = v->v;
             if (v->x < x0) x0 = v->x;
             if (v->x > x1) x1 = v->x;
             if (v->y < y0) y0 = v->y;
@@ -3324,6 +3332,7 @@ static void xj_record(const vk_draw_cmd *c) {
         u->x0 = x0; u->y0 = y0; u->x1 = x1; u->y1 = y1;
         u->first = j->nv + o; u->count = cnt;
         u->key = hfps_key(state, cnt, x1 - x0, y1 - y0, dst[o].u, dst[o].v);
+        u->ekey = hfps_key(state, cnt, u1 - u0, v1 - v0, u0, v0);
     }
     if (j->nu >= XJ_MAX_UNITS && n > 0) j->overflow = 1;
     j->nv += n;

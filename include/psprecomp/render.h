@@ -163,6 +163,9 @@ extern int psp_render_aa;
  * say so in the log). The host tells the renderer whether the notes scroll, and how fast, with a callback
  * it answers at each publish (guest thread, GE lock held): 1 = the lane moves. */
 extern int psp_render_high_fps;
+/* High fps effects (round 42c): 1 = the HUD's position, size and transparency animations (judgment, combo) are drawn between the guest frame
+ * before and the one shown, which delays those draws by one frame; the lane stays extrapolated. 0 = off. Only with psp_render_high_fps. */
+extern int psp_render_high_fps_effects;
 typedef struct { float vy, line_y; } psp_hfps_motion;
 typedef int (*psp_hfps_motion_fn)(psp_hfps_motion *out);
 void psp_render_set_hfps_motion(psp_hfps_motion_fn fn);
@@ -182,7 +185,7 @@ extern int psp_present_out_w, psp_present_out_h;
  * window changed size. `suspend` gives up the surface (Android, app in the background). */
 int psp_render_direct_wanted(void);
 int psp_render_direct_live(void);
-int psp_render_direct_present(int refit);
+int psp_render_direct_present(int refit);   /* bit 0: the window changed; bit 1: a new guest frame (not shown twice if an extra already became it) */
 int psp_render_direct_present_extra(uint64_t t_pub_us);   /* round 42: the same frame again (published at t_pub_us, host monotonic), its movers shifted by the phase it will have when the screen shows it; 0 shown, <0 not now */
 int psp_render_present_paces(void);   /* the swapchain is FIFO: the present call itself holds the presenter to the screen's refresh */
 void psp_render_direct_suspend(void);

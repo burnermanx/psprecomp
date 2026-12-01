@@ -44,6 +44,7 @@ static VkDeviceMemory   g_front_mem;
 static VkImageView      g_front_view;
 static int              g_front_valid;        /* a frame has been published */
 static uint64_t         g_front_vb;           /* the guest vblank it was published at */
+static uint64_t         g_ov_last_vb;         /* the vblank whose overlay layer the last present refreshed */
 static uint64_t         g_presented_vb;       /* ... and the last one the presenter showed */
 
 static VkImage          g_ov_img;
@@ -268,9 +269,10 @@ static int xf_init(void) {
                       host_props, 0, &g_xf_vbuf, &g_xf_vmem, (void **)&g_xf_vptr, NULL, NULL) != 0) return -1;
     for (int i = 0; i < 2; i++) {
         g_xj[i].v = (vk_vertex *)malloc((size_t)XJ_MAX_VERTS * sizeof(vk_vertex));
+        g_xj[i].pv = (vk_vertex *)malloc((size_t)XJ_MAX_VERTS * sizeof(vk_vertex));
         g_xj[i].c = (xj_cmd *)malloc((size_t)XJ_MAX_CMDS * sizeof(xj_cmd));
         g_xj[i].u = (hfps_unit *)malloc((size_t)XJ_MAX_UNITS * sizeof(hfps_unit));
-        if (!g_xj[i].v || !g_xj[i].c || !g_xj[i].u) return -1;
+        if (!g_xj[i].v || !g_xj[i].pv || !g_xj[i].c || !g_xj[i].u) return -1;
         g_xj[i].id = 0;
     }
     g_xj_r = 0;
@@ -316,27 +318,38 @@ static void xj_publish(uint64_t vb) {
     if (!r->overflow && r->nv > 0) {
         for (int i = 0; i < r->nc; i++) r->c[i].pipe = get_pipeline(r->c[i].pipe_key);
         r->nmov = hfps_plan(r->u, r->nu, prev_ok ? p->u : NULL, prev_ok ? p->nu : 0, &r->mo, g_xj_generic);
+        /* effects (round 42c): the gameplay scene only; the same sprite in two frames whose position, size or colour changed */
+        if (psp_render_high_fps_effects && r->scene == 3 && prev_ok) {
+            r->nfx = hfps_effects(r->u, r->nu, p->u, p->nu, (const hfps_vtx *)r->v, (const hfps_vtx *)p->v);
+            for (int i = 0; i < r->nu; i++) {
+                const hfps_unit *u = &r->u[i];
+                if (u->eff) memcpy(r->pv + u->first, p->v + u->pfirst, (size_t)u->count * sizeof(vk_vertex));
+            }
+        }
     }
+    if (psp_perf_on && r->nfx) { psp_perf_add(PSP_PERF_HFPS_FX_UNITS, (uint64_t)r->nfx); psp_perf_count(PSP_PERF_HFPS_FX_FRAMES); }
     r->t_pub_us = dp_us();
-    if (g_xj_log && (r->nmov || g_xj_log_all)) {
-        fprintf(g_xj_log, "F %llu %d %.4f %.2f\n", (unsigned long long)vb, r->nmov, (double)r->mo.vy, (double)r->mo.line_y);
+    r->vb = vb;
+    if (g_xj_log && (r->nmov || r->nfx || g_xj_log_all)) {
+        fprintf(g_xj_log, "F %llu %d %.4f %.2f %d\n", (unsigned long long)vb, r->nmov, (double)r->mo.vy, (double)r->mo.line_y, r->nfx);
         for (int i = 0; i < r->nu; i++) {
             const hfps_unit *u = &r->u[i];
-            if (u->sx == 0 && u->sy == 0 && !g_xj_log_all) continue;
+            if (u->sx == 0 && u->sy == 0 && !u->eff && !g_xj_log_all) continue;
             int slot = -1;
             for (int k = 0; k < r->nc; k++) if (u->first >= r->c[k].first && u->first < r->c[k].first + r->c[k].count) { slot = r->c[k].tex_slot; break; }
-            fprintf(g_xj_log, "U %llu %08x %.3f %.3f %.3f %.3f %.3f %.3f %d %d %.3f %.3f\n", (unsigned long long)vb,
+            fprintf(g_xj_log, "U %llu %08x %.3f %.3f %.3f %.3f %.3f %.3f %d %d %.3f %.3f %d\n", (unsigned long long)vb,
                     slot >= 0 ? g_tex_cache[slot].tex_addr : 0u, (double)u->x0, (double)u->y0, (double)u->x1, (double)u->y1,
-                    (double)u->sx, (double)u->sy, (int)u->lane, (int)u->has_d, (double)u->dx, (double)u->dy);
+                    (double)u->sx, (double)u->sy, (int)u->lane, (int)u->has_d, (double)u->dx, (double)u->dy, (int)u->eff);
         }
         fflush(g_xj_log);
     }
     __atomic_store_n(&g_xj_pub_id, r->id, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_xj_ready, r->nmov > 0 && !r->overflow, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xj_ready, (r->nmov > 0 || r->nfx > 0) && !r->overflow, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xj_fx_ready, r->nfx > 0 && !r->overflow, __ATOMIC_RELEASE);
     g_xj_pubs++;
     g_xj_r ^= 1;
     xj_t *n = &g_xj[g_xj_r];
-    n->nv = 0; n->nc = 0; n->nu = 0; n->overflow = 0; n->nmov = 0;
+    n->nv = 0; n->nc = 0; n->nu = 0; n->overflow = 0; n->nmov = 0; n->nfx = 0;
     n->id = ++g_xj_serial;
 }
 
@@ -823,11 +836,29 @@ static void dp_write_shot(const uint8_t *px, uint32_t w, uint32_t h, int bgra, c
 }
 
 
+/* The picture out of a window-sized readback: the frame's own pixels when the window is a whole multiple of it (one sample
+ * per frame pixel), else the whole window. */
+static void dp_write_shot_cut(const uint8_t *shot, int ew, int eh, int dx, int dy, int dw, int dh, int bgra, const char *path) {
+    const int fw = VW, fh = VH;
+    if (dw % fw == 0 && dh % fh == 0) {
+        const int k = dw / fw;
+        uint8_t *cut = (uint8_t *)malloc((size_t)fw * fh * 4u);
+        if (!cut) return;
+        for (int y = 0; y < fh; y++)
+            for (int x = 0; x < fw; x++)
+                memcpy(cut + ((size_t)y * fw + x) * 4, shot + ((size_t)(dy + y * k) * ew + dx + x * k) * 4, 4);
+        dp_write_shot(cut, (uint32_t)fw, (uint32_t)fh, bgra, path);
+        free(cut);
+    } else {
+        dp_write_shot(shot, (uint32_t)ew, (uint32_t)eh, bgra, path);
+    }
+}
+
 /* The presenter's extra frame: the presentable journal's frame drawn again from the base it started from with
  * its movers `phi` vblanks on. Takes g_xj_m and keeps it on success (the caller releases it after the submit:
  * the publish must not change the base or the journal in between). Returns the image holding it, as a transfer
  * source, or NULL (then the lock is not held). */
-static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi) {
+static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi, float tfx) {
     pthread_mutex_lock(&g_xj_m);
     xj_t *j = &g_xj[g_xj_r ^ 1];
     if (!__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) || j->id != g_xj_pub_id || j->overflow || j->nv == 0 || g_xj_pubs < 2) {
@@ -842,6 +873,25 @@ static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi) {
         float sh[2];
         hfps_shift(u, &j->mo, phi, sh);
         for (uint32_t k = 0; k < u->count; k++) { dst[u->first + k].x += sh[0]; dst[u->first + k].y += sh[1]; }
+    }
+    /* effects: between the frame before (tfx 0) and this one (tfx 1): position, size and colour */
+    if (j->nfx > 0) {
+        for (int i = 0; i < j->nu; i++) {
+            const hfps_unit *u = &j->u[i];
+            if (!u->eff) continue;
+            for (uint32_t k = 0; k < u->count; k++) {
+                const vk_vertex *a = &j->pv[u->first + k];
+                vk_vertex *d = &dst[u->first + k];
+                d->x = a->x + (d->x - a->x) * tfx;
+                d->y = a->y + (d->y - a->y) * tfx;
+                uint32_t col = 0;
+                for (int sft = 0; sft < 32; sft += 8) {
+                    const float c0 = (float)((a->rgba >> sft) & 0xFF), c1 = (float)((d->rgba >> sft) & 0xFF);
+                    col |= (uint32_t)(c0 + (c1 - c0) * tfx + 0.5f) << sft;
+                }
+                d->rgba = col;
+            }
+        }
     }
     /* the frame's start: the colour and depth the target held before it */
     dp_barrier_a(cb, g_xf_color, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -898,9 +948,13 @@ static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi) {
 
 static int dp_present_locked(int refit, float phi) {
     if (!g_front_valid) return 1;
-    const int extra = phi >= 0.f;
+    const uint64_t fvb = g_front_vb;      /* one reading: the guest may publish while this runs */
+    int extra = phi >= 0.f;
+    uint64_t jvb_shown = 0;               /* an extra: the vblank of the journal it is drawn from */
+    float tfx = 0.f;                      /* an extra: where the effects are between the frame before and that one, 0..1 */
     /* An extra frame needs the journal of a frame with movers, and no overlay that reads the frame back. */
     if (extra && (!g_xj_on || !__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) || psp_window_overlay_needs_frame())) return 1;
+
     if (!g_dp_sc || refit || g_dp_need_new) {
         if (dp_swapchain() != 0) return -1;
     }
@@ -929,9 +983,24 @@ static int dp_present_locked(int refit, float phi) {
             }
         }
     }
-    static int shot_extra = -1;      /* EMOTIONALSENSE_HFPS_SHOT_EXTRA=1: the capture is of the first extra frame at or after the vblank */
-    if (shot_extra < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_SHOT_EXTRA"); shot_extra = e && *e && *e != '0'; }
-    const int want_shot = g_dp_shot_ok && shot_next < shot_n && g_front_vb >= shot_vb[shot_next] && extra == shot_extra;
+    /* EMOTIONALSENSE_HFPS_SHOT_EXTRA=1: the capture is of the first extra frame at or after the vblank; =both: three images of one
+     * run, the real frame E, the extra drawn from it and the next real frame, written as <prefix>_<E>_real.ppm, _extra.ppm, _next.ppm
+     * (every present from the vblank on is read back until a real frame, an extra from it and the real frame after it have been seen). */
+    static int shot_extra = -1;
+    if (shot_extra < 0) {
+        const char *e = getenv("EMOTIONALSENSE_HFPS_SHOT_EXTRA");
+        shot_extra = e && !strcmp(e, "both") ? 2 : e && *e && *e != '0';
+    }
+    /* both: the next three presents after the vblank, each with the guest's own frame at that moment beside it (raw), written when
+     * the third has been drawn. Persistent host buffers, so a capture costs a GPU copy and not a stall (a stall makes the
+     * presenter skip refreshes). <prefix>_<k>_shown.ppm and _raw.ppm, k = 0, 1, 2, and the phases in the log. */
+    static VkBuffer both_buf[3][2];
+    static VkDeviceMemory both_mem[3][2];
+    static uint8_t *both_ptr[3][2];
+    static uint64_t both_vb[3], both_jvb[3], both_rawvb[3];
+    static float both_phi[3], both_tfx[3];
+    static int both_n;
+    const int want_shot = g_dp_shot_ok && shot_next < shot_n && fvb >= shot_vb[shot_next] && shot_extra < 2 && extra == shot_extra;
 
     uint64_t w0 = dp_us();
     vkWaitForFences(g_dev, 1, &g_dp_fence[f], VK_TRUE, UINT64_MAX);
@@ -952,8 +1021,8 @@ static int dp_present_locked(int refit, float phi) {
 
     int ov_fresh = 0;
     int ov_on;
-    if (extra) ov_on = g_ov_last_on;           /* the overlay changes per guest vblank, not per refresh */
-    else { ov_on = dp_overlay(&ov_fresh); g_ov_last_on = ov_on; }
+    if (extra && fvb == g_ov_last_vb) ov_on = g_ov_last_on;     /* the overlay changes per guest vblank, not per refresh */
+    else { ov_on = dp_overlay(&ov_fresh); g_ov_last_on = ov_on; g_ov_last_vb = fvb; }
     if (ov_on && ov_fresh) {
         /* The staging memory is about to change: the frame still in flight may be copying from it. */
         w0 = dp_us();
@@ -989,11 +1058,22 @@ static int dp_present_locked(int refit, float phi) {
 
     if (extra) {
         /* The phase at the moment the picture reaches the screen: on a FIFO swapchain the acquire returns when the
-         * screen has just taken the image before, so ours is shown one refresh later; on the others, now. */
-        const uint64_t shown_at = dp_us() + (g_dp_fifo && g_xj_hz > 0 ? 1000000u / (uint64_t)g_xj_hz : 0);
-        const uint64_t tp = __atomic_load_n(&g_xj_tpub_us, __ATOMIC_RELAXED);
+         * screen has just taken the image before, so ours is shown one refresh later; on the others, now. It is counted from
+         * the publish of the newest journal, so every present while something moves is drawn for the time it will be on the screen
+         * (a frame drawn as it was published would be at least that refresh old). It can go past 1 when the next frame is late. */
+        pthread_mutex_lock(&g_xj_m);
+        const xj_t *jj = &g_xj[g_xj_r ^ 1];
+        const uint64_t tp = jj->t_pub_us;
+        jvb_shown = jj->vb;
+        pthread_mutex_unlock(&g_xj_m);
+        const uint64_t lag_us = g_dp_fifo && g_xj_hz > 0 ? 1000000u / (uint64_t)g_xj_hz : 0;
+        const uint64_t shown_at = dp_us() + lag_us;
         phi = tp && shown_at > tp ? (float)(shown_at - tp) / 16683.0f : 0.f;
-        if (phi > 1.f) phi = 1.f;
+        if (phi > 2.f) phi = 2.f;
+        /* The effects are drawn one frame behind the lane: between the frame before the journal and the journal, over the
+         * span of phases a frame is shown for (from the refresh it takes to reach the screen on). */
+        tfx = phi - (float)(lag_us ? lag_us : 1000000u / (uint64_t)(g_xj_hz > 0 ? g_xj_hz : 60)) / 16683.0f;
+        tfx = tfx < 0.f ? 0.f : tfx > 1.f ? 1.f : tfx;
     }
 
     /* Where the picture goes: the frame's aspect, whole multiples when the window is one. */
@@ -1061,7 +1141,7 @@ static int dp_present_locked(int refit, float phi) {
     VkImage cur = g_front_img;
     int xj_locked = 0, did_extra = 0;
     if (extra) {
-        VkImage x = dp_record_extra(cb, f, phi);
+        VkImage x = dp_record_extra(cb, f, phi, tfx);
         if (x) { cur = x; xj_locked = 1; did_extra = 1; }
         else if (pts) { /* nothing recorded: the stamps below still read as zero-length */ }
     }
@@ -1122,9 +1202,35 @@ static int dp_present_locked(int refit, float phi) {
     VkBuffer shot_buf = NULL;
     VkDeviceMemory shot_mem = NULL;
     uint8_t *shot_ptr = NULL;
-    if (want_shot && create_buffer("present-shot", (VkDeviceSize)ew * eh * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    int both_slot = -1;
+    /* the buffers are made a second before the capture, so that the capture itself does no allocation */
+    const int both_armed = g_dp_shot_ok && shot_extra == 2 && shot_next < shot_n && both_n < 3 && fvb + 90 >= shot_vb[shot_next];
+    if (both_armed) {
+        for (int t = 0; t < 3; t++)
+            for (int k = 0; k < 2; k++) {
+                const size_t nb = k ? (size_t)VW * VH * 4u : (size_t)ew * eh * 4u;
+                if (!both_ptr[t][k])
+                    create_buffer("present-shot", (VkDeviceSize)nb, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
+                                  &both_buf[t][k], &both_mem[t][k], (void **)&both_ptr[t][k], NULL, NULL);
+            }
+    }
+    if (both_armed && fvb >= shot_vb[shot_next]) {
+        both_slot = both_n;
+        for (int k = 0; k < 2 && both_slot >= 0; k++) {
+            if (!both_ptr[both_slot][k]) both_slot = -1;
+        }
+        if (both_slot >= 0) {
+            both_vb[both_slot] = fvb; both_jvb[both_slot] = extra ? jvb_shown : 0; both_phi[both_slot] = extra ? phi : -1.f; both_tfx[both_slot] = tfx;
+            both_n++;
+            VkBufferImageCopy rc = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)VW, (uint32_t)VH, 1 } };
+            vkCmdCopyImageToBuffer(cb, g_front_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, both_buf[both_slot][1], 1, &rc);
+        }
+    }
+    if (both_slot >= 0 || (want_shot && create_buffer("present-shot", (VkDeviceSize)ew * eh * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
-                                   &shot_buf, &shot_mem, (void **)&shot_ptr, NULL, NULL) == 0) {
+                                   &shot_buf, &shot_mem, (void **)&shot_ptr, NULL, NULL) == 0)) {
+        if (both_slot >= 0) { shot_buf = both_buf[both_slot][0]; shot_ptr = both_ptr[both_slot][0]; }
         dp_barrier(cb, si, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT,
                    VK_ACCESS_TRANSFER_READ_BIT, (VkImageLayout)VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1150,6 +1256,7 @@ static int dp_present_locked(int refit, float phi) {
                             .pWaitSemaphores = &g_dp_rend[idx], .swapchainCount = 1, .pSwapchains = &g_dp_sc,
                             .pImageIndices = &idx };
     pthread_mutex_lock(&g_q_lock);
+    if (both_slot >= 0) both_rawvb[both_slot] = g_front_vb;      /* the guest frame the raw copy holds: the newest at the submit */
     vkQueueSubmit(g_queue, 1, &sub, g_dp_fence[f]);
     if (xj_locked) pthread_mutex_unlock(&g_xj_m);     /* the publish may go on: the replay is queued before its copies */
     w0 = dp_us();
@@ -1158,7 +1265,7 @@ static int dp_present_locked(int refit, float phi) {
     waited += t_present_done - w0;
     pthread_mutex_unlock(&g_q_lock);
     g_dp_frame++;
-    g_presented_vb = g_front_vb;
+    g_presented_vb = fvb;
     if (ov_on && ov_fresh) {
         if (g_ov_upl_n > 0) {
             for (int i = 0; i < g_ov_upl_n; i++)
@@ -1176,27 +1283,27 @@ static int dp_present_locked(int refit, float phi) {
     if (r == VK_ERROR_OUT_OF_DATE_KHR) g_dp_need_new = 1;
     else if (r == VK_ERROR_SURFACE_LOST_KHR) dp_free_swapchain(1);
 
-    if (shot_ptr) {
-        if (shot_n == 1 && strstr(shot_path, ".ppm")) snprintf(shot_file, sizeof shot_file, "%s", shot_path);
-        else snprintf(shot_file, sizeof shot_file, "%s_%llu.ppm", shot_path, (unsigned long long)g_front_vb);
-        vkWaitForFences(g_dev, 1, &g_dp_fence[f], VK_TRUE, UINT64_MAX);
-        const int bgra = g_dp_fmt == VK_FORMAT_B8G8R8A8_UNORM;
-        if (dw % fw == 0 && dh % fh == 0) {
-            const int k = dw / fw;
-            uint8_t *cut = (uint8_t *)malloc((size_t)fw * fh * 4u);
-            if (cut) {
-                for (int y = 0; y < fh; y++)
-                    for (int x = 0; x < fw; x++)
-                        memcpy(cut + ((size_t)y * fw + x) * 4, shot_ptr + ((size_t)(dy + y * k) * ew + dx + x * k) * 4, 4);
-                dp_write_shot(cut, (uint32_t)fw, (uint32_t)fh, bgra, shot_file);
-                free(cut);
+    if (shot_ptr && both_slot >= 0) {
+        if (both_n == 3) {
+            vkWaitForFences(g_dev, DP_FRAMES, g_dp_fence, VK_TRUE, UINT64_MAX);
+            for (int t = 0; t < 3; t++) {
+                snprintf(shot_file, sizeof shot_file, "%s_%d_shown.ppm", shot_path, t);
+                dp_write_shot_cut(both_ptr[t][0], ew, eh, dx, dy, dw, dh, g_dp_fmt == VK_FORMAT_B8G8R8A8_UNORM, shot_file);
+                snprintf(shot_file, sizeof shot_file, "%s_%d_raw.ppm", shot_path, t);
+                dp_write_shot(both_ptr[t][1], (uint32_t)VW, (uint32_t)VH, 0, shot_file);
+                psp_log("vulkan: direct present: shot %d: guest vblank %llu, raw vblank %llu, journal %llu, phase %.4f, effects at %.4f, shown at %dx%d (picture %dx%d at %d,%d)\n",
+                        t, (unsigned long long)both_vb[t], (unsigned long long)both_rawvb[t], (unsigned long long)both_jvb[t], (double)both_phi[t], (double)both_tfx[t], ew, eh, dw, dh, dx, dy);
             }
-        } else {
-            dp_write_shot(shot_ptr, (uint32_t)ew, (uint32_t)eh, bgra, shot_file);
+            shot_next++;
         }
+    } else if (shot_ptr && both_slot < 0) {
+        vkWaitForFences(g_dev, 1, &g_dp_fence[f], VK_TRUE, UINT64_MAX);
+        if (shot_n == 1 && strstr(shot_path, ".ppm")) snprintf(shot_file, sizeof shot_file, "%s", shot_path);
+        else snprintf(shot_file, sizeof shot_file, "%s_%llu.ppm", shot_path, (unsigned long long)fvb);
+        dp_write_shot_cut(shot_ptr, ew, eh, dx, dy, dw, dh, g_dp_fmt == VK_FORMAT_B8G8R8A8_UNORM, shot_file);
         shot_next++;
         psp_log("vulkan: direct present: captured the swapchain image of vblank %llu to %s\n",
-                (unsigned long long)g_front_vb, shot_file);
+                (unsigned long long)fvb, shot_file);
         vkDestroyBuffer(g_dev, shot_buf, NULL);
         vkFreeMemory(g_dev, shot_mem, NULL);
     }
@@ -1216,8 +1323,13 @@ static int dp_present_locked(int refit, float phi) {
  * (no surface: the caller tries again shortly). */
 int psp_render_direct_present(int refit) {
     if (!__atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE)) return -1;
+    /* A new guest frame while the journal has something that moves is drawn like an extra (phase 0 or later, for the time it
+     * will be on the screen), never as the raw frame, which is at least a refresh old when it appears. */
+    const int fresh = (refit & 2) && !(refit & 1);
+    refit &= 1;
     pthread_mutex_lock(&g_dp_lock);
-    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(refit, -1.f) : -1;
+    const int as_extra = fresh && g_xj_on && __atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) && !psp_window_overlay_needs_frame();
+    int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(refit, as_extra ? 0.f : -1.f) : -1;
     pthread_mutex_unlock(&g_dp_lock);
     return rc;
 }

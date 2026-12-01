@@ -129,7 +129,7 @@ static void report(int n, uint64_t dt_us) {
              "vk flush/s=%.0f full/s=%.0f gpu_wait_ms/s=%.1f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
              "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f pub_wait_ms/s=%.1f | "
              "gpu_ms/frame upload=%.2f/%.2f batch=%.2f/%.2f publish=%.2f/%.2f blit=%.2f/%.2f overlay=%.2f/%.2f (avg/max) | "
-             "hfps extra/s=%.1f cpu_ms=%.2f gpu_ms/extra=%.2f | "
+             "hfps extra/s=%.1f cpu_ms=%.2f gpu_ms/extra=%.2f fx_units/s=%.1f fx_frames/s=%.1f | "
              "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
              n, (double)nfr / sec, (double)(sw - sw_snap) / sec, D(PSP_PERF_PARK), D(PSP_PERF_PARK_TIMEOUT),
              D(PSP_PERF_BATON_WAKE), D(PSP_PERF_BATON_USELESS), D(PSP_PERF_HANDOVER_WAIT), D(PSP_PERF_PREEMPT), hold / 1000.0,
@@ -144,6 +144,7 @@ static void report(int n, uint64_t dt_us) {
              GA(PSP_GPU_BLIT), GM(PSP_GPU_BLIT), GA(PSP_GPU_OVERLAY), GM(PSP_GPU_OVERLAY),
              D(PSP_PERF_HFPS_EXTRAS), D(PSP_PERF_HFPS_EXTRAS) > 0 ? D(PSP_PERF_HFPS_US) / D(PSP_PERF_HFPS_EXTRAS) / 1000.0 : 0.0,
              D(PSP_PERF_HFPS_EXTRAS) > 0 ? gs[PSP_GPU_REPLAY] / 1e6 / ((double)(cur[PSP_PERF_HFPS_EXTRAS] - snap[PSP_PERF_HFPS_EXTRAS])) : 0.0,
+             D(PSP_PERF_HFPS_FX_UNITS), D(PSP_PERF_HFPS_FX_FRAMES),
              (double)(ab - ab_snap) / sec, (unsigned long long)au, (unsigned long long)(au - au_snap),
              D(PSP_PERF_CB), gap / 1000.0, lmin * 1000.0 / 44100.0, lmax * 1000.0 / 44100.0);
     #undef D

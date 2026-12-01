@@ -526,7 +526,7 @@ static int present_direct(void) {
         }
         if (atomic_exchange(&g_dirty, 0) || fresh || refit) {
             snap_seq = cur;
-            if (psp_render_direct_present(refit) < 0) {
+            if (psp_render_direct_present(refit | (fresh ? 2 : 0)) < 0) {
                 /* no surface right now (just back from the background, a minimised window): later */
                 if (refit) atomic_store(&g_refit, 1);
                 atomic_store(&g_dirty, 1);

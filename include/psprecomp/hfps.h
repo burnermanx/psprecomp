@@ -17,6 +17,8 @@
 
 #include <stdint.h>
 
+typedef struct { float x, y, z; uint32_t rgba; float u, v; } hfps_vtx;   /* the renderer's vertex */
+
 typedef struct {
     uint64_t key;               /* identity: texture, state, size, texture coordinates */
     float    x0, y0, x1, y1;    /* bounding box of its vertices, 480x272 pixels */
@@ -25,6 +27,9 @@ typedef struct {
     uint32_t first, count;      /* its vertices in the journal */
     uint8_t  has_d;
     uint8_t  lane;              /* moves with the lane model: cut at the judgment line */
+    uint64_t ekey;              /* identity without the size: texture, state, texture coordinates (a sprite that scales keeps it) */
+    uint32_t pfirst;            /* eff: where the same unit's vertices were in the frame before */
+    uint8_t  eff;               /* an effect: position, size or colour changed since the frame before, drawn between the two */
 } hfps_unit;
 
 typedef struct {
@@ -36,6 +41,14 @@ typedef struct {
 /* Decide the steps of `cur` from `prev` (the frame before; NULL or 0 units = none). Returns how many
  * units got a step. Units are matched by key, nearest step first. */
 int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const hfps_motion *mo, int generic);
+
+/* Effects (round 42c): which units of `cur` are the same sprite as one of `prev` whose position, size or colour
+ * changed (the judgment, the combo), and so can be drawn between the two frames. A key must occur as many times in
+ * both frames, among the units that are not the lane; the k-th of one is the k-th of the other. `vcur`/`vprev` are
+ * the vertex arrays of the two frames (the renderer's vertex layout).
+ * Sets eff and pfirst; returns how many. Units that moved by the lane model or a step are not effects. */
+int hfps_effects(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev,
+                 const hfps_vtx *vcur, const hfps_vtx *vprev);
 
 /* The shift of `u` at phase `phi` (vblanks since the frame, 0..1): out[0] = x, out[1] = y. */
 void hfps_shift(const hfps_unit *u, const hfps_motion *mo, float phi, float out[2]);

@@ -50,6 +50,8 @@ enum {
     PSP_PERF_PUB_WAIT_US,   /* time the guest thread waited for the previous publish copy (the GPU finishing the frame before) */
     PSP_PERF_HFPS_EXTRAS,   /* extra frames shown (high fps) */
     PSP_PERF_HFPS_US,       /* ... presenter time spent on them, microseconds */
+    PSP_PERF_HFPS_FX_UNITS, /* effect units interpolated, summed over the published frames */
+    PSP_PERF_HFPS_FX_FRAMES,/* published frames that had effect units */
     PSP_PERF_N
 };
 /* GPU time per stage (Vulkan timestamp queries, read once the fence has signalled): `ns` is one

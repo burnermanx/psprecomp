@@ -104,8 +104,24 @@ static int              g_dp_shot_ok;         /* the swapchain was made with TRA
 static int              g_pw_ok;              /* VK_KHR_present_wait is on (EMOTIONALSENSE_PRESENT_WAIT=1): every present carries an id */
 static uint64_t         g_pw_sent;            /* the last present id given */
 static int              g_pw_started;
+static pthread_mutex_t  g_pw_m = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t         g_pw_k, g_pw_s;       /* the newest present the screen is known to have shown, and when (dp_us) */
+static double           g_pw_period = 0.0;    /* the screen's period in us, from the gaps between shown presents (0: not yet) */
+static int              g_hfps_phase_acq;     /* EMOTIONALSENSE_HFPS_PHASE=acquire: the pre-42e phase (acquire + one refresh), for comparison */
+static unsigned         g_test_jitter_us;     /* EMOTIONALSENSE_HFPS_TEST_JITTER_US: random sleep before each acquire (a compositor that does not hand images back on the refresh) */
+
+static int              g_pw_avail;           /* the device offers both extensions (set by render_vulkan.c) */
+static int modes_has(const int32_t *m, uint32_t n, int v) { for (uint32_t i = 0; i < n; i++) if (m[i] == v) return 1; return 0; }
 
 static uint64_t dp_us(void);
+
+/* Diagnostic: EMOTIONALSENSE_PHASE_LOG=<file>. "P <id> <acquire us> <journal vblank> <phase> <journal publish us>" per present (phase -1 for a
+ * raw frame), "S <id> <us>" when present_wait says the screen showed it (needs EMOTIONALSENSE_PRESENT_WAIT=1). scripts/measure_phase.py. */
+static FILE *g_phl;
+static uint64_t g_phl_acq, g_phl_tp, g_phl_jvb;
+static float g_phl_phi = -1.f;
+static int g_phl_grid;
+static double g_phs_T; static uint64_t g_phs_at; static int g_phs_ok;     /* the slew-limited lane place (see the extra branch) */
 
 /* Diagnostic: waits for each present id in turn and records the time between two screen presentations (perf-shown). */
 static void *dp_pw_thread(void *arg) {
@@ -117,7 +133,15 @@ static void *dp_pw_thread(void *arg) {
         const VkSwapchainKHR sc = g_dp_sc;
         if (!sc || id > __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE)) { struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); continue; }
         const int r = wait(g_dev, sc, id, 100000000ull);
-        if (r == VK_SUCCESS) { const uint64_t t = dp_us(); if (last) psp_perf_shown_gap(t - last); last = t; id++; stuck = 0; }
+        if (r == VK_SUCCESS) { const uint64_t t = dp_us();
+            pthread_mutex_lock(&g_pw_m);
+            if (g_pw_k == id - 1 && g_pw_s) { const double gap = (double)(t - g_pw_s), nom = 1e6 / (g_xj_hz > 0 ? g_xj_hz : 60);
+                if (gap > nom * 0.7 && gap < nom * 1.3) g_pw_period = g_pw_period > 0 ? g_pw_period + (gap - g_pw_period) / 32.0 : gap; }
+            g_pw_k = id; g_pw_s = t;
+            pthread_mutex_unlock(&g_pw_m);
+            if (g_phl) fprintf(g_phl, "S %llu %llu\n", (unsigned long long)id, (unsigned long long)t);
+            if (last) psp_perf_shown_gap(t - last);
+            last = t; id++; stuck = 0; }
         else if (r == 2 /* VK_TIMEOUT */ && ++stuck < 5) continue;
         else { id = __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE) + 1; last = 0; stuck = 0; }   /* a new swapchain, or a present that never came */
     }
@@ -597,6 +621,17 @@ static int dp_swapchain(void) {
         if (r == VK_ERROR_SURFACE_LOST_KHR) dp_free_swapchain(1);
         return -1;
     }
+    {
+        const char *vs = getenv("EMOTIONALSENSE_VSYNC");
+        psp_report("vulkan: direct present: present mode %s asked, %s got (supported:%s%s%s%s), %u images asked, extent %ux%u, present_wait/present_id %s\n",
+                   vs && vs[0] == '0' ? "MAILBOX/IMMEDIATE" : "FIFO", mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : "IMMEDIATE",
+                   modes_has(modes, nm, VK_PRESENT_MODE_FIFO_KHR) ? " FIFO" : "", modes_has(modes, nm, VK_PRESENT_MODE_MAILBOX_KHR) ? " MAILBOX" : "",
+                   modes_has(modes, nm, VK_PRESENT_MODE_IMMEDIATE_KHR) ? " IMMEDIATE" : "", modes_has(modes, nm, 3) ? " FIFO_RELAXED" : "",
+                   want, ext.width, ext.height, g_pw_ok ? "on" : g_pw_avail ? "available (EMOTIONALSENSE_PRESENT_WAIT=1 turns it on)" : "not offered");
+    }
+    { const char *e = getenv("EMOTIONALSENSE_HFPS_PHASE"); g_hfps_phase_acq = e && !strcmp(e, "acquire"); }
+    { const char *e = getenv("EMOTIONALSENSE_HFPS_TEST_JITTER_US"); g_test_jitter_us = e ? (unsigned)atoi(e) : 0; }
+    if (!g_phl && getenv("EMOTIONALSENSE_PHASE_LOG")) g_phl = fopen(getenv("EMOTIONALSENSE_PHASE_LOG"), "w");
     g_dp_fmt = fm[pick].format;
     g_dp_ext = ext;
     g_dp_mode = mode;
@@ -1065,6 +1100,7 @@ static int dp_present_locked(int refit, float phi) {
 
     uint32_t idx = 0;
     int r = VK_SUCCESS;
+    if (g_test_jitter_us) usleep((useconds_t)((unsigned)rand() % g_test_jitter_us));
     for (int tries = 0; tries < 2; tries++) {
         w0 = dp_us();
         r = vkAcquireNextImageKHR(g_dev, g_dp_sc, 1000000000ull, g_dp_acq[f], VK_NULL_HANDLE, &idx);
@@ -1081,6 +1117,8 @@ static int dp_present_locked(int refit, float phi) {
         return -1;
     }
 
+    g_phl_phi = -1.f;
+    g_phl_acq = dp_us();
     if (extra) {
         /* The phase at the moment the picture reaches the screen: on a FIFO swapchain the acquire returns when the
          * screen has just taken the image before, so ours is shown one refresh later; on the others, now. It is counted from
@@ -1092,13 +1130,49 @@ static int dp_present_locked(int refit, float phi) {
         jvb_shown = jj->vb;
         pthread_mutex_unlock(&g_xj_m);
         const uint64_t lag_us = g_dp_fifo && g_xj_hz > 0 ? 1000000u / (uint64_t)g_xj_hz : 0;
-        const uint64_t shown_at = dp_us() + lag_us;
+        uint64_t shown_at = dp_us() + lag_us;
+        /* Round 42e: where the compositor shows images is not tied to when the acquire returns (gamescope hands an image back when it
+         * commits the next one, not on the refresh), so "acquire + one refresh" wanders by up to a refresh. With present_wait the
+         * display itself is the clock: the last present known to be shown, plus one period per present since (this one is the
+         * pw_sent + 1th), moved on by whole periods if that is already past. */
+        if (g_pw_ok && !g_hfps_phase_acq) {
+            pthread_mutex_lock(&g_pw_m);
+            const uint64_t k = g_pw_k, ks = g_pw_s;
+            const double per = g_pw_period > 0 ? g_pw_period : 1e6 / (g_xj_hz > 0 ? g_xj_hz : 60);
+            pthread_mutex_unlock(&g_pw_m);
+            const uint64_t now = dp_us(), sent = __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE);
+            if (ks && now - ks < 200000u && sent >= k) {
+                double t = (double)ks + (double)(sent + 1 - k) * per;
+                if (t < (double)now) t += per * ceil(((double)now - t) / per);
+                shown_at = (uint64_t)t;
+                g_phl_grid = 1;
+            }
+        }
         phi = tp && shown_at > tp ? (float)(shown_at - tp) / 16683.0f : 0.f;
-        if (phi > 2.f) phi = 2.f;
+        if (phi > 4.f) phi = 4.f;       /* three refreshes of queue plus a late frame */
+        /* The lane's place, T = journal vblank + phase in vblanks, must advance by the time between two presents and never go back.
+         * The ideal T goes back when a guest frame is published later than the one before it predicted (the extrapolation ran past it)
+         * and jumps when the late frames come in a bunch. So each present moves T from the last one by 0.5 to 1.5 times the time
+         * that passed (a slew limit): a miss is absorbed over a few presents instead of showing as a step back and a jump. A
+         * jump forward of more than 3 vblanks (a stall, a scene) starts over; going back never does. */
+        if (!g_hfps_phase_acq && tp && shown_at > g_phs_at) {
+            const double dt = (double)(shown_at - g_phs_at) / 16683.0, ideal = (double)jvb_shown + (double)phi;
+            const double hi = g_phs_T + 1.5 * dt;
+            if (g_phs_ok && ideal - hi < 3.0) {       /* it never starts over backwards: the journal's vblank only grows */
+                const double lo = g_phs_T + 0.5 * (dt < 2.0 ? dt : 2.0);
+                g_phs_T = ideal < lo ? lo : ideal > hi ? hi : ideal;
+            } else g_phs_T = ideal;
+            g_phs_ok = 1;
+            phi = (float)(g_phs_T - (double)jvb_shown);
+            if (phi < 0.f) phi = 0.f;
+            if (phi > 4.f) phi = 4.f;
+        } else g_phs_ok = 0;
+        g_phs_at = shown_at;
         /* The effects are drawn one frame behind the lane: between the frame before the journal and the journal, over the
          * span of phases a frame is shown for (from the refresh it takes to reach the screen on). */
         tfx = phi - (float)(lag_us ? lag_us : 1000000u / (uint64_t)(g_xj_hz > 0 ? g_xj_hz : 60)) / 16683.0f;
         tfx = tfx < 0.f ? 0.f : tfx > 1.f ? 1.f : tfx;
+        g_phl_phi = phi; g_phl_tp = tp; g_phl_jvb = jvb_shown;
     }
 
     /* Where the picture goes: the frame's aspect, whole multiples when the window is one. */
@@ -1294,6 +1368,9 @@ static int dp_present_locked(int refit, float phi) {
     waited += t_present_done - w0;
     pthread_mutex_unlock(&g_q_lock);
     g_dp_frame++;
+    if (g_phl && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+        fprintf(g_phl, "P %llu %llu %llu %.4f %llu\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
+                (unsigned long long)g_phl_jvb, (double)g_phl_phi, (unsigned long long)g_phl_tp);
     g_presented_vb = fvb;
     if (ov_on && ov_fresh) {
         if (g_ov_upl_n > 0) {

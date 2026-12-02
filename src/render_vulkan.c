@@ -2673,6 +2673,11 @@ VkPhysicalDeviceProperties chosen_props;
     /* The direct present wants a graphics family that can present to the window's surface (a
      * throw-away surface answers that); and the device must have VK_KHR_swapchain. */
     const char *dev_exts[3] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    #ifdef __ANDROID__
+#define AUTO_PW 0           /* not tried on a phone's compositor */
+#else
+#define AUTO_PW (psp_render_high_fps > 0)
+#endif
     int want_pw = 0;
     uint32_t dev_next = 0;
     if (g_direct_req) {
@@ -2703,7 +2708,8 @@ VkPhysicalDeviceProperties chosen_props;
                     if (!strcmp(ep[i].extensionName, "VK_KHR_present_wait")) pwt = 1;
                 }
                 const char *pe = getenv("EMOTIONALSENSE_PRESENT_WAIT");     /* diagnostic: times the screen's own presentations */
-                want_pw = pe && *pe == '1' && pid && pwt;
+                want_pw = pid && pwt && (pe && *pe ? *pe == '1' : AUTO_PW);   /* high fps uses it for the display clock (round 42e) */
+                g_pw_avail = pid && pwt;
                 free(ep);
             }
         }

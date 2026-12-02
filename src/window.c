@@ -500,7 +500,17 @@ static int hfps_screen_hz(void) {
  * mode of each monitor is the current one and whether it is "variable" (D-Bus, read with gdbus, no privilege); /sys/class/drm
  * vrr_capable only says the monitor can, not that it is on, so it is not used. Other desktops, X11 and Windows: unknown (Windows
  * has no call that says a screen is in G-Sync/FreeSync mode; DXGI only says tearing is allowed). */
+/* Under gamescope (Steam Deck game mode, or a nested session): the compositor keeps the newest frame and shows it at its own rate. */
+static const char *gamescope_how(void) {
+    if (getenv("GAMESCOPE_WAYLAND_DISPLAY")) return "GAMESCOPE_WAYLAND_DISPLAY set";
+    const char *d = getenv("XDG_CURRENT_DESKTOP");
+    if (d && strstr(d, "gamescope")) return "XDG_CURRENT_DESKTOP";
+    if (getenv("ENABLE_GAMESCOPE_WSI")) return "ENABLE_GAMESCOPE_WSI set";
+    return NULL;
+}
+
 static int vrr_detect(const char **why) {
+    if (gamescope_how()) { *why = "gamescope does not say"; return -1; }
 #if defined(__linux__) && !defined(__ANDROID__)
     FILE *f = popen("timeout 2 gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig "
                     "--method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null", "r");
@@ -549,6 +559,16 @@ int psp_window_vrr(void) {
 
 void psp_window_report_modes(void) {
     psp_window_vrr();
+    {
+        const char *e = getenv("EMOTIONALSENSE_HIGH_FPS_RATE");
+        SDL_DisplayMode dm;
+        const char *gs = gamescope_how();
+        char r[200];
+        if (e && *e) snprintf(r, sizeof r, "%d Hz (EMOTIONALSENSE_HIGH_FPS_RATE)", atoi(e));
+        else if (SDL_GetCurrentDisplayMode(0, &dm) == 0) snprintf(r, sizeof r, "%d Hz (SDL display mode of display 0, %dx%d, video driver %s)", dm.refresh_rate, dm.w, dm.h, SDL_GetCurrentVideoDriver());
+        else snprintf(r, sizeof r, "unknown rate (SDL gave no display mode)");
+        psp_report("display: %s; gamescope: %s%s\n", r, gs ? "yes, " : "no", gs ? gs : "");
+    }
     psp_report("%s", g_vrr_lines);
     if (g_hfps_why[0]) psp_report("high fps: %s\n", g_hfps_why);
 }

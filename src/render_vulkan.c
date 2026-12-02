@@ -856,20 +856,40 @@ static uint64_t    g_dump_bytes;
 #define DUMP_WRITTEN 2048
 static uint64_t    g_dump_written[DUMP_WRITTEN];   /* 0 = empty slot */
 
+/* EMOTIONALSENSE_TEX_QUEUE=dir: the same capture, but only for keys that have no file in the pack
+ * and none in the queue yet, so the launcher can upscale the new ones and add them to the pack. */
+static int g_queue_mode;
+static void pack_scan(void);
+static char g_pack_dir[512];
+
+static int file_exists(const char *dir, uint64_t key) {
+    char path[640];
+    snprintf(path, sizeof path, "%s/%016llx.png", dir, (unsigned long long)key);
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
 static int dump_enabled(void) {
     if (g_dump_on < 0) {
         const char *d = getenv("EMOTIONALSENSE_TEX_DUMP");
+        const char *q = getenv("EMOTIONALSENSE_TEX_QUEUE");
+        if (!(d && *d) && q && *q) { d = q; g_queue_mode = 1; }
         g_dump_on = (d && *d) ? 1 : 0;
         if (g_dump_on) {
-            char path[512];
             g_dump_dir = d;
-            snprintf(path, sizeof path, "%s/index.txt", d);
-            g_dump_index = fopen(path, "w");
-            if (!g_dump_index) {
-                psp_log("tex dump: cannot write to %s\n", d);
-                g_dump_on = 0;
+            if (g_queue_mode) {
+                g_dump_index = NULL;
             } else {
-                fprintf(g_dump_index, "# key addr fmt w h scene\n");
+                char path[512];
+                snprintf(path, sizeof path, "%s/index.txt", d);
+                g_dump_index = fopen(path, "w");
+                if (!g_dump_index) {
+                    psp_log("tex dump: cannot write to %s\n", d);
+                    g_dump_on = 0;
+                } else {
+                    fprintf(g_dump_index, "# key addr fmt w h scene\n");
+                }
             }
         }
     }
@@ -902,6 +922,10 @@ static void dump_addr_note(uint32_t addr) {
 
 static void dump_write(uint64_t key, uint32_t addr, const psp_draw_state *st,
                        int w, int h) {
+    if (g_queue_mode) {
+        pack_scan();
+        if (file_exists(g_pack_dir, key) || file_exists(g_dump_dir, key)) return;
+    }
     /* The same art turns up at several addresses (another screen, another
      * run); the key is what names the file, so write it once. */
     uint32_t wi = (uint32_t)(key >> 40) & (DUMP_WRITTEN - 1u);
@@ -1116,7 +1140,6 @@ typedef struct {
 
 static vk_pack_entry g_pack[PACK_MAX];
 static int           g_pack_scanned;
-static char          g_pack_dir[512];
 static int           g_pack_used;
 static int           g_pack_skipped;
 static int           g_pack_over;

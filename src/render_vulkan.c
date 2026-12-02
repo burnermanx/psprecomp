@@ -108,6 +108,7 @@ typedef struct {
     VkDescriptorSet   desc_set_linear;
     int               layout_ready;
     int               uv_scale;      /* 1, or the pack's integer multiple */
+    int               gv;            /* 1 repainted by the button rules, 2 kept plain for a fill (glyph_fill), else 0: variants never take each other's slot */
     int               img_fmt;       /* PSP_TEXFMT_*: RGBA8, or the compressed blocks of a pack file */
     int               img_src;       /* 0 the game's own, else the tag of the pack entry it was made from */
     int               img_w, img_h;  /* size of the image actually allocated */
@@ -1963,7 +1964,20 @@ void psp_tex_upscale_report(FILE *f) {
     pthread_mutex_unlock(&g_up_m);
 }
 
-static int resolve_texture(const psp_draw_state *st) {
+/* A stretched fill (a few texels of UV over many pixels) taken from inside a glyph rectangle: the game
+ * paints a dark translucent panel with the middle of a disc glyph. The glyph's new symbol would paint it
+ * the symbol's colour, so such a draw uses the texture as the game made it. `uv` = u0, u1, v0, v1. */
+static int glyph_fill(uint64_t key, int w, int h, const float *uv) {
+    for (int i = 0; i < g_glyph_n; i++) {
+        const psp_glyph_rule *r = &g_glyph_rules[i];
+        if (r->key == key && r->w == w && r->h == h && uv[0] >= (float)r->x && uv[1] <= (float)(r->x + r->gw) &&
+            uv[2] >= (float)r->y && uv[3] <= (float)(r->y + r->gh))
+            return 1;
+    }
+    return 0;
+}
+
+static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     {   /* scene changes, for holding a pack swap back during a song */
         const uint32_t sc = psp_scene_now();
         if (sc != g_scene_last) { g_scene_last = sc; __atomic_add_fetch(&g_scene_gen, 1u, __ATOMIC_RELAXED); }
@@ -2002,13 +2016,17 @@ static int resolve_texture(const psp_draw_state *st) {
      * different cache entry from the original. The dump key and the pack
      * lookup below keep using the original hash. */
     const uint64_t data_hash_orig = data_hash;
-    int glyph_swap = 0;
+    int glyph_swap = 0, gv = 0;
     const uint32_t gmap_id = g_gmap[g_gmap_cur].id;
-    if (g_glyph_n && gmap_id &&
-        glyph_has_rule(dump_key(data_hash, clut_hash, st->tex_fmt, st->tex_w, st->tex_h),
-                       st->tex_w, st->tex_h)) {
-        glyph_swap = 1;
-        data_hash ^= GLYPH_SALT * (0x9E3779B97F4A7C15ull * gmap_id | 1ull);
+    if (g_glyph_n && gmap_id) {
+        const uint64_t gk = dump_key(data_hash, clut_hash, st->tex_fmt, st->tex_w, st->tex_h);
+        if (glyph_has_rule(gk, st->tex_w, st->tex_h)) {
+            if (fill_uv && glyph_fill(gk, st->tex_w, st->tex_h, fill_uv)) gv = 2;
+            else {
+                glyph_swap = 1; gv = 1;
+                data_hash ^= GLYPH_SALT * (0x9E3779B97F4A7C15ull * gmap_id | 1ull);
+            }
+        }
     }
 
     const int bga = bga_candidate(st);
@@ -2077,7 +2095,7 @@ static int resolve_texture(const psp_draw_state *st) {
             e->tex_h == st->tex_h &&
             e->tex_fmt == st->tex_fmt &&
             e->tex_swizzle == st->tex_swizzle &&
-            (e->uv_scale > 0 ? e->uv_scale : 1) == uv_scale && e->img_src == psrc) {   /* the original of a texture whose upscale or pack file is ready is not a hit */
+            e->gv == gv && (e->uv_scale > 0 ? e->uv_scale : 1) == uv_scale && e->img_src == psrc) {   /* the original of a texture whose upscale or pack file is ready is not a hit */
             if (e->clut_meta == clut_meta &&
                 e->clut_hash == clut_hash &&
                 e->data_hash == data_hash) {
@@ -2158,6 +2176,7 @@ static int resolve_texture(const psp_draw_state *st) {
     e->batch_used = g_batch_id;
     e->uv_scale = uv_scale;
     e->img_src = psrc;
+    e->gv = gv;
     return slot;
 }
 
@@ -3734,7 +3753,26 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
         vk_flush();
     }
 
-    int tex_slot = resolve_texture(st);
+    float fill_uv[4], *fuv = NULL;
+    if (st->tex_enable && count >= 2 && g_glyph_n) {          /* a few texels over many pixels: a fill (glyph_fill) */
+        float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
+        int x0 = 1 << 30, x1 = -(1 << 30), y0 = 1 << 30, y1 = -(1 << 30);
+        for (int i = 0; i < count; i++) {
+            if (v[i].u < u0) u0 = v[i].u;
+            if (v[i].u > u1) u1 = v[i].u;
+            if (v[i].v < v0) v0 = v[i].v;
+            if (v[i].v > v1) v1 = v[i].v;
+            if (v[i].x < x0) x0 = v[i].x;
+            if (v[i].x > x1) x1 = v[i].x;
+            if (v[i].y < y0) y0 = v[i].y;
+            if (v[i].y > y1) y1 = v[i].y;
+        }
+        if (u1 - u0 <= 6.0f && v1 - v0 <= 6.0f && (x1 - x0 >= 20 || y1 - y0 >= 20)) {
+            fill_uv[0] = u0; fill_uv[1] = u1; fill_uv[2] = v0; fill_uv[3] = v1;
+            fuv = fill_uv;
+        }
+    }
+    int tex_slot = resolve_texture(st, fuv);
     g_uv_scale = g_tex_cache[tex_slot].uv_scale > 0
                      ? (float)g_tex_cache[tex_slot].uv_scale : 1.0f;
 

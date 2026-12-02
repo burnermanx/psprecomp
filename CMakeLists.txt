@@ -42,6 +42,7 @@ add_library(psprecomp STATIC
     src/hfps.c
     src/render_vulkan.c
     src/tex_png.c
+    src/tex_upscale.c
     src/vfpu.c
     src/traps.c
     src/window.c

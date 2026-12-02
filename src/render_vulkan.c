@@ -16,6 +16,7 @@
 #include "psprecomp/hle.h"
 #include "psprecomp/perf.h"
 #include "psprecomp/hfps.h"
+#include "psprecomp/tex_upscale.h"
 
 #ifdef PSPRECOMP_VULKAN
 
@@ -1626,6 +1627,132 @@ static void bga_arrive(uint32_t *dst, int slot, uint64_t data_hash) {
                 g_bga.ms / (double)g_bga.n_arrive, 30.0 * g_bga.ms / (double)g_bga.n_arrive);
 }
 
+/* ---- Real-time texture upscale (round 41, U3) ---------------------------------------------------------
+ *
+ * --tex-upscale lanczos: a texture the pack has no file for is upscaled 4x by a helper thread and swapped in when ready, the
+ * same way a pack texture is (vk_pack_entry, uv_scale 4). Priority: pack, then this, then the game's own. Only textures
+ * that come back: one is queued when the same (address, content) is seen in three different batches, which keeps out
+ * what the game generates per frame (text, counters); VRAM (video) is never taken. Until the result is ready the original is
+ * drawn; the cache entry of the original is not a hit once the result exists (resolve_texture compares the scale). */
+#define UP_MAX 1024
+#define UP_QUEUE 64
+#define UP_SEEN 4096
+
+static pthread_mutex_t g_up_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_up_cv = PTHREAD_COND_INITIALIZER;
+static vk_pack_entry   g_up[UP_MAX];                 /* the results (under g_up_m) */
+static struct { uint64_t key; uint32_t *px; int w, h; } g_up_q[UP_QUEUE];
+static int             g_up_qn;
+static int             g_up_started, g_up_used, g_up_over;
+static uint64_t        g_up_bytes, g_up_ns;
+static struct { uint64_t key; uint32_t addr; uint64_t batch; uint8_t seen; } g_up_seen[UP_SEEN];
+
+static uint64_t up_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static void *up_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_up_m);
+    for (;;) {
+        while (g_up_qn == 0) pthread_cond_wait(&g_up_cv, &g_up_m);
+        const uint64_t key = g_up_q[0].key;
+        uint32_t *src = g_up_q[0].px;
+        const int w = g_up_q[0].w, h = g_up_q[0].h;
+        memmove(&g_up_q[0], &g_up_q[1], (size_t)(g_up_qn - 1) * sizeof g_up_q[0]);
+        g_up_qn--;
+        const uint64_t bytes = (uint64_t)w * 4u * (uint64_t)h * 4u * 4u;
+        const int room = g_up_bytes + bytes <= g_pack_limit;
+        pthread_mutex_unlock(&g_up_m);
+        uint32_t *out = room ? malloc(bytes) : NULL;
+        const uint64_t t0 = up_now_ns();
+        if (out && psp_tex_upscale(src, w, h, 4, out) != 0) { free(out); out = NULL; }
+        const uint64_t dt = up_now_ns() - t0;
+        free(src);
+        pthread_mutex_lock(&g_up_m);
+        if (!room && !g_up_over) {
+            g_up_over = 1;
+            psp_log("tex upscale: over the %llu MiB budget, keeping the original textures\n", (unsigned long long)(g_pack_limit >> 20));
+        }
+        if (out) {
+            uint32_t i = pack_slot(key);
+            int placed = 0;
+            for (int probe = 0; probe < 64 && !placed; probe++, i = (i + 1u) & (UP_MAX - 1u)) {
+                if (g_up[i].state == 0) {
+                    g_up[i].key = key; g_up[i].px = out; g_up[i].w = w * 4; g_up[i].h = h * 4;
+                    __atomic_store_n(&g_up[i].state, 1, __ATOMIC_RELEASE);
+                    placed = 1;
+                }
+            }
+            if (placed) { g_up_used++; g_up_bytes += bytes; g_up_ns += dt; }
+            else free(out);
+        }
+    }
+    return NULL;
+}
+
+static vk_pack_entry *up_lookup(uint64_t key) {
+    uint32_t i = pack_slot(key);
+    for (int probe = 0; probe < 64; probe++, i = (i + 1u) & (UP_MAX - 1u)) {
+        if (__atomic_load_n(&g_up[i].state, __ATOMIC_ACQUIRE) == 0) return NULL;
+        if (g_up[i].key == key) return &g_up[i];
+    }
+    return NULL;
+}
+
+/* One sighting of a texture the pack has not got. On the third, in a third batch, it is decoded and queued. */
+static void up_note(const psp_draw_state *st, uint64_t key) {
+    const int w = st->tex_w, h = st->tex_h;
+    const uint32_t addr = st->tex_addr & PSP_ADDR_MASK;
+    uint32_t i = (uint32_t)((key ^ ((uint64_t)addr * 0x9E3779B97F4A7C15ull)) >> 40) & (UP_SEEN - 1u);
+    for (int probe = 0; probe < 32; probe++, i = (i + 1u) & (UP_SEEN - 1u)) {
+        if (g_up_seen[i].seen == 0) {
+            g_up_seen[i].key = key; g_up_seen[i].addr = addr; g_up_seen[i].batch = g_batch_id; g_up_seen[i].seen = 1;
+            return;
+        }
+        if (g_up_seen[i].key != key || g_up_seen[i].addr != addr) continue;
+        if (g_up_seen[i].batch == g_batch_id || g_up_seen[i].seen >= 3) return;
+        g_up_seen[i].batch = g_batch_id;
+        if (++g_up_seen[i].seen < 3) return;
+        uint32_t *px = malloc((size_t)w * (size_t)h * 4u);
+        if (!px) { g_up_seen[i].seen = 2; return; }
+        tex_decode(st, px, w, h);
+        pthread_mutex_lock(&g_up_m);
+        if (!g_up_started) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, up_worker, NULL) == 0) { pthread_detach(t); g_up_started = 1; }
+        }
+        if (g_up_started && g_up_qn < UP_QUEUE) {
+            g_up_q[g_up_qn].key = key; g_up_q[g_up_qn].px = px; g_up_q[g_up_qn].w = w; g_up_q[g_up_qn].h = h;
+            g_up_qn++;
+            px = NULL;
+            pthread_cond_signal(&g_up_cv);
+        } else g_up_seen[i].seen = 2;       /* queue full: asked again in the next batch */
+        pthread_mutex_unlock(&g_up_m);
+        free(px);
+        return;
+    }
+}
+
+/* Which textures are worth it: the game's own art in main memory, not video (VRAM), not the 1x1 and 2x2 fills, and 4x of it
+ * fits a staging slot. */
+static int up_eligible(const psp_draw_state *st) {
+    const uint32_t addr = st->tex_addr & PSP_ADDR_MASK;
+    return psp_render_tex_upscale && st->tex_w >= 8 && st->tex_h >= 8 &&
+           !(addr >= PSP_VRAM_BASE && addr < PSP_VRAM_BASE + PSP_VRAM_SIZE) &&
+           (uint64_t)st->tex_w * (uint64_t)st->tex_h * 16u <= g_tex_cap;
+}
+
+void psp_tex_upscale_report(FILE *f) {
+    if (!f || !g_up_started) return;
+    pthread_mutex_lock(&g_up_m);
+    fprintf(f, "tex upscale: lanczos, %d textures, %.1f MiB, %.1f ms each on average (helper thread)\n", g_up_used,
+            (double)g_up_bytes / (1024.0 * 1024.0), g_up_used ? (double)g_up_ns / 1e6 / g_up_used : 0.0);
+    pthread_mutex_unlock(&g_up_m);
+}
+
 static int resolve_texture(const psp_draw_state *st) {
     if (st->clear || !st->tex_enable) {
         g_tex_cache[g_dummy_white_slot].batch_used = g_batch_id;
@@ -1709,9 +1836,9 @@ static int resolve_texture(const psp_draw_state *st) {
                                                  st->tex_w, st->tex_h));
     }
 
-    vk_pack_entry *pack = pack_lookup(dump_key(data_hash_orig, clut_hash, st->tex_fmt,
-                                               st->tex_w, st->tex_h),
-                                      st->tex_w, st->tex_h);
+    const uint64_t pkey = dump_key(data_hash_orig, clut_hash, st->tex_fmt, st->tex_w, st->tex_h);
+    vk_pack_entry *pack = pack_lookup(pkey, st->tex_w, st->tex_h);
+    if (!pack && up_eligible(st) && !(pack = up_lookup(pkey))) up_note(st, pkey);
     /* A pack texture larger than one staging slot (12 MiB with frames in flight) cannot be uploaded:
      * use the game's own texture instead of writing past the slot. */
     if (pack && (uint64_t)pack->w * (uint64_t)pack->h * 4u > g_tex_cap) pack = NULL;
@@ -1728,7 +1855,8 @@ static int resolve_texture(const psp_draw_state *st) {
             e->tex_w == st->tex_w &&
             e->tex_h == st->tex_h &&
             e->tex_fmt == st->tex_fmt &&
-            e->tex_swizzle == st->tex_swizzle) {
+            e->tex_swizzle == st->tex_swizzle &&
+            (e->uv_scale > 0 ? e->uv_scale : 1) == uv_scale) {      /* the original of a texture whose upscale is ready is not a hit */
             if (e->clut_meta == clut_meta &&
                 e->clut_hash == clut_hash &&
                 e->data_hash == data_hash) {

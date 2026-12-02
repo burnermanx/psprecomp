@@ -170,6 +170,10 @@ extern int psp_render_high_fps_effects;
  * presents, so each guest frame is shown when it is ready and not repeated; with high fps the extras stay at the screen's
  * maximum rate (FIFO holds the presenter to it). window.c resolves it and says why in the log. */
 extern int psp_render_vrr;
+/* Real-time texture upscale (round 41): 0 off, 1 Lanczos 4x on a helper thread for textures that come back and have no pack file
+ * (tex_upscale.h). The pack comes first. Vulkan renderer only. */
+extern int psp_render_tex_upscale;
+void psp_tex_upscale_report(FILE *f);
 typedef struct { float vy, line_y; } psp_hfps_motion;
 typedef int (*psp_hfps_motion_fn)(psp_hfps_motion *out);
 void psp_render_set_hfps_motion(psp_hfps_motion_fn fn);

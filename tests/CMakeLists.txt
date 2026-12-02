@@ -71,3 +71,7 @@ add_test(NAME window_mode COMMAND test_window_mode)
 add_executable(test_tex_upscale test_tex_upscale.c)
 target_link_libraries(test_tex_upscale PRIVATE psprecomp m)
 add_test(NAME tex_upscale COMMAND test_tex_upscale)
+
+add_executable(test_tex_compress test_tex_compress.c)
+target_link_libraries(test_tex_compress PRIVATE psprecomp m)
+add_test(NAME tex_compress COMMAND test_tex_compress)

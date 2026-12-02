@@ -246,6 +246,8 @@ typedef struct {
  * rasterised by the renderer), centred in the box, in `rgb` (0 = the dark of the original text).
  * Look index 4 START, 5 SELECT, 6 left shoulder, 7 right shoulder. */
 void psp_render_set_glyph_rules(const psp_glyph_rule *rules, int n);
+/* 1 when some rule names this texture key (the pack converter keeps those as PNG: the rules paint RGBA texels) */
+int psp_render_glyph_key(uint64_t key);
 void psp_render_set_glyph_map(const psp_glyph_map *m);
 
 /* Texture dump (EMOTIONALSENSE_TEX_DUMP). Writes RGBA8 PNGs, no dependency. */

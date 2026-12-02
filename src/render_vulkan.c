@@ -17,6 +17,7 @@
 #include "psprecomp/perf.h"
 #include "psprecomp/hfps.h"
 #include "psprecomp/tex_upscale.h"
+#include "psprecomp/tex_compress.h"
 
 #ifdef PSPRECOMP_VULKAN
 
@@ -34,6 +35,11 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#endif
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 #define FB_W 480
@@ -102,6 +108,8 @@ typedef struct {
     VkDescriptorSet   desc_set_linear;
     int               layout_ready;
     int               uv_scale;      /* 1, or the pack's integer multiple */
+    int               img_fmt;       /* PSP_TEXFMT_*: RGBA8, or the compressed blocks of a pack file */
+    int               img_src;       /* 0 the game's own, else the tag of the pack entry it was made from */
     int               img_w, img_h;  /* size of the image actually allocated */
     uint64_t          xj_cur, xj_prev;   /* the last two journals (high fps) that draw with it */
 } vk_tex_entry;
@@ -863,11 +871,14 @@ static void pack_scan(void);
 static char g_pack_dir[512];
 
 static int file_exists(const char *dir, uint64_t key) {
-    char path[640];
-    snprintf(path, sizeof path, "%s/%016llx.png", dir, (unsigned long long)key);
-    FILE *f = fopen(path, "rb");
-    if (f) fclose(f);
-    return f != NULL;
+    static const char *const ext[2] = { "png", "estx" };      /* a compressed pack file counts as the texture being there */
+    for (int i = 0; i < 2; i++) {
+        char path[640];
+        snprintf(path, sizeof path, "%s/%016llx.%s", dir, (unsigned long long)key, ext[i]);
+        FILE *f = fopen(path, "rb");
+        if (f) { fclose(f); return 1; }
+    }
+    return 0;
 }
 
 static int dump_enabled(void) {
@@ -1043,7 +1054,18 @@ static int tex_desc_write(vk_tex_entry *e) {
     return 0;
 }
 
-static int alloc_tex_slot(int w, int h) {
+static uint64_t g_tex_gpu_now, g_tex_gpu_peak;     /* bytes of texture images alive (what the formats need, not the driver's padding) */
+
+static uint64_t tex_img_bytes(int w, int h, int fmt) {
+    return fmt == PSP_TEXFMT_RGBA ? (uint64_t)w * (uint64_t)h * 4u : (uint64_t)psp_estx_payload_size(w, h);
+}
+
+static VkFormat tex_vkfmt(int f) {
+    return f == PSP_TEXFMT_BC7 ? VK_FORMAT_BC7_UNORM_BLOCK : f == PSP_TEXFMT_ASTC4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+                                                                                : VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+static int alloc_tex_slot(int w, int h, int fmt) {
     int best = -1;
     uint64_t oldest = UINT64_MAX;
     for (int i = 2; i < MAX_TEX_CACHE; i++) {
@@ -1065,7 +1087,7 @@ static int alloc_tex_slot(int w, int h) {
         }
     }
     vk_tex_entry *e = &g_tex_cache[best];
-    if (e->used && (e->img_w != w || e->img_h != h)) {
+    if (e->used && (e->img_w != w || e->img_h != h || e->img_fmt != fmt)) {
         fl_retire(e->gpu_seq);   /* a batch still in flight may sample it */
         vkDestroyImageView(g_dev, e->view, NULL);
         vkDestroyImage(g_dev, e->image, NULL);
@@ -1074,18 +1096,22 @@ static int alloc_tex_slot(int w, int h) {
         e->view = VK_NULL_HANDLE;
         e->memory = VK_NULL_HANDLE;
         e->used = 0;
+        g_tex_gpu_now -= tex_img_bytes(e->img_w, e->img_h, e->img_fmt);
     }
     if (!e->used) {
-        if (create_image((uint32_t)w, (uint32_t)h, VK_FORMAT_R8G8B8A8_UNORM,
+        if (create_image((uint32_t)w, (uint32_t)h, tex_vkfmt(fmt),
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, &e->image, &e->memory, &e->view) != 0)
             return -1;
         if (tex_desc_write(e) != 0) return -1;
         e->used = 1;
         e->layout_ready = 0;
+        g_tex_gpu_now += tex_img_bytes(w, h, fmt);
+        if (g_tex_gpu_now > g_tex_gpu_peak) g_tex_gpu_peak = g_tex_gpu_now;
     }
     e->img_w = w;
     e->img_h = h;
+    e->img_fmt = fmt;
     return best;
 }
 
@@ -1102,6 +1128,7 @@ static int queue_solid_texture(int slot, uint32_t color) {
         e->tex_h = 1;
         e->img_w = 1;
         e->img_h = 1;
+        e->img_fmt = PSP_TEXFMT_RGBA;
         e->layout_ready = 0;
     }
     uint32_t off = (g_tex_staging_off + 3u) & ~3u;
@@ -1124,46 +1151,74 @@ static int queue_solid_texture(int slot, uint32_t color) {
  * emitted and the shader sees the scaled size, so wrapping and clamping keep
  * working in the scaled space.
  *
- * The whole pack is decoded once, before the first frame. Decoding on first
- * use was the obvious thing and it is wrong: a 2048x2048 decode takes tens of
- * milliseconds, the audio ring holds about forty, and the result was an
- * underrun in the middle of a song (measured at vblank 2067). */
+ * Round 41g: the pack no longer holds the first frame back. Helper threads (at a low priority) read the files while the
+ * game already runs on the original textures, and a texture changes to its pack version the first time a batch asks
+ * for it after the file is ready (the cache entry of the original is not a hit once the pack version exists). The
+ * render thread never waits: a lookup of a texture that is not ready yet answers "keep the original" and moves the
+ * file to the front of the queue. Decoding on first use, on the render thread, was the thing that underran the audio
+ * (measured at vblank 2067), and that is still never done. During a song (scene 3) a texture that became ready in
+ * that same scene is held back until the next one, so nothing changes under the player's eyes in the middle of it.
+ *
+ * Files: <key>.estx (BC7 or ASTC 4x4 blocks, uploaded as they are: no decode, a quarter of the memory) or <key>.png (a
+ * pack of an earlier version, decoded here). A key with both uses the .estx. A compressed file the GPU cannot sample
+ * (BC7 on a phone, ASTC on most desktops) is skipped, with a line in the log, and so is a compressed file for a texture
+ * the button rules repaint (the converter leaves those as PNG). EMOTIONALSENSE_PACK_THREADS=<n> (default 3, 1 to 8) and
+ * EMOTIONALSENSE_PACK_SYNC=1 (wait for the whole pack before the first frame, the old behaviour) are for measuring. */
 
 #define PACK_MAX 1024
+#define PACK_TAG_PACK 1
+#define PACK_TAG_UP 2
 
 typedef struct {
     uint64_t  key;
-    uint32_t *px;
+    uint32_t *px;           /* RGBA8 texels, or the blocks of a compressed file */
     int       w, h;
-    int       state;        /* 0 empty, 1 loaded */
+    int       fmt;          /* PSP_TEXFMT_* */
+    int       tag;          /* PACK_TAG_*: what made it (a cache entry made from another source is not a hit) */
+    uint32_t  ready_gen;    /* the scene generation it became ready in */
+    uint64_t  bytes;        /* what an upload copies */
+    int       state;        /* 0 empty, 1 loaded (atomic: set last, read with acquire) */
 } vk_pack_entry;
 
+typedef struct { uint64_t key; int estx; int state; int wanted; } vk_pack_job;   /* state 0 waiting, 1 taken, 2 done */
+
 static vk_pack_entry g_pack[PACK_MAX];
+static vk_pack_job   g_pj[PACK_MAX];
+static int           g_pj_n, g_pj_pending, g_pj_threads;
+static pthread_mutex_t g_pack_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pack_cv = PTHREAD_COND_INITIALIZER;
 static int           g_pack_scanned;
-static int           g_pack_used;
-static int           g_pack_skipped;
-static int           g_pack_over;
-static uint64_t      g_pack_bytes;
-static uint64_t      g_pack_limit;
+static int           g_pack_held;                     /* lookups answered "not yet" for a texture ready inside a song */
+static int           g_pack_used, g_pack_estx, g_pack_skipped, g_pack_unsupported, g_pack_glyph_skipped, g_pack_over;
+static uint64_t      g_pack_bytes, g_pack_limit;
+static uint64_t      g_pack_t0, g_pack_ready_ns, g_pack_cpu_ns;
 static float         g_uv_scale = 1.0f;
+static int           g_gpu_bc7, g_gpu_astc;           /* the device can sample these (set where the device is made) */
+static uint32_t      g_scene_gen;                     /* counts scene changes, as seen by the render thread */
+static uint32_t      g_scene_last = 0xFFFFFFFFu;
+
+static uint64_t pack_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
 
 static uint32_t pack_slot(uint64_t key) {
     return (uint32_t)(key >> 40) & (PACK_MAX - 1u);
 }
 
-/* Insert one decoded file. Returns 0 when it fits, -1 when it does not. */
-static int pack_insert(uint64_t key, uint32_t *px, int w, int h) {
+/* Insert one loaded file (g_pack_m held). Returns 0 when it fits, -1 when it does not. */
+static int pack_insert(uint64_t key, uint32_t *px, int w, int h, int fmt, uint64_t bytes) {
     uint32_t i = pack_slot(key);
     for (int probe = 0; probe < 64; probe++, i = (i + 1u) & (PACK_MAX - 1u)) {
         vk_pack_entry *e = &g_pack[i];
         if (e->state == 0) {
-            e->key = key;
-            e->px = px;
-            e->w = w;
-            e->h = h;
-            e->state = 1;
+            e->key = key; e->px = px; e->w = w; e->h = h; e->fmt = fmt; e->tag = PACK_TAG_PACK; e->bytes = bytes;
+            e->ready_gen = __atomic_load_n(&g_scene_gen, __ATOMIC_RELAXED);
             g_pack_used++;
-            g_pack_bytes += (uint64_t)w * (uint64_t)h * 4u;
+            if (fmt != PSP_TEXFMT_RGBA) g_pack_estx++;
+            g_pack_bytes += bytes;
+            __atomic_store_n(&e->state, 1, __ATOMIC_RELEASE);
             return 0;
         }
         if (e->key == key) return 0;    /* same art twice; keep the first */
@@ -1171,36 +1226,112 @@ static int pack_insert(uint64_t key, uint32_t *px, int w, int h) {
     return -1;
 }
 
-static void pack_load_file(const char *name) {
-    /* <16 hex>.png and nothing else. */
-    if (strlen(name) != 20 || strcmp(name + 16, ".png") != 0) return;
-    uint64_t key = 0;
-    for (int i = 0; i < 16; i++) {
-        int c = name[i];
-        int v;
-        if (c >= '0' && c <= '9') v = c - '0';
-        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
-        else return;
-        key = (key << 4) | (uint64_t)v;
-    }
+/* Load one file of the pack on a helper thread. */
+static void pack_load_job(const vk_pack_job *j) {
     char path[640];
-    snprintf(path, sizeof path, "%s/%s", g_pack_dir, name);
+    snprintf(path, sizeof path, "%s/%016llx.%s", g_pack_dir, (unsigned long long)j->key, j->estx ? "estx" : "png");
     uint32_t *px = NULL;
-    int w = 0, h = 0;
-    if (psp_tex_png_read(path, &px, &w, &h) != 0) return;
-    uint64_t size = (uint64_t)w * (uint64_t)h * 4u;
-    if (g_pack_bytes + size > g_pack_limit) {
+    int w = 0, h = 0, fmt = PSP_TEXFMT_RGBA;
+    uint64_t bytes = 0;
+    if (j->estx) {
+        void *blocks = NULL;
+        size_t n = 0;
+        if (psp_estx_read(path, &fmt, &w, &h, &blocks, &n) != 0) return;
+        const int ok = fmt == PSP_TEXFMT_BC7 ? g_gpu_bc7 : fmt == PSP_TEXFMT_ASTC4 ? g_gpu_astc : 0;
+        if (!ok) {
+            free(blocks);
+            pthread_mutex_lock(&g_pack_m);
+            if (!g_pack_unsupported++)
+                psp_log("tex pack: %s files are not usable on this GPU, keeping the original textures for them "
+                        "(make the pack again for this device)\n", fmt == PSP_TEXFMT_BC7 ? "BC7" : "ASTC");
+            pthread_mutex_unlock(&g_pack_m);
+            return;
+        }
+        px = blocks;
+        bytes = n;
+    } else {
+        if (psp_tex_png_read(path, &px, &w, &h) != 0) return;
+        bytes = (uint64_t)w * (uint64_t)h * 4u;
+    }
+    pthread_mutex_lock(&g_pack_m);
+    if (g_pack_bytes + bytes > g_pack_limit) {
         free(px);
         if (!g_pack_over) {
             g_pack_over = 1;
-            psp_log("tex pack: over the %llu MiB budget, keeping the "
-                            "original textures\n",
+            psp_log("tex pack: over the %llu MiB budget, keeping the original textures\n",
                     (unsigned long long)(g_pack_limit >> 20));
         }
-        return;
+    } else if (pack_insert(j->key, px, w, h, fmt, bytes) != 0) free(px);
+    pthread_mutex_unlock(&g_pack_m);
+}
+
+static void *pack_worker(void *arg) {
+    (void)arg;
+#ifdef __linux__
+    /* the game's own threads (guest CPU, GE, audio) come first: this is background work */
+    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+#endif
+    for (;;) {
+        pthread_mutex_lock(&g_pack_m);
+        int j = -1;
+        for (int i = 0; i < g_pj_n && j < 0; i++)
+            if (g_pj[i].state == 0 && __atomic_load_n(&g_pj[i].wanted, __ATOMIC_RELAXED)) j = i;   /* asked for already */
+        for (int i = 0; i < g_pj_n && j < 0; i++)
+            if (g_pj[i].state == 0) j = i;
+        if (j < 0) { pthread_mutex_unlock(&g_pack_m); return NULL; }
+        g_pj[j].state = 1;
+        const vk_pack_job job = g_pj[j];
+        pthread_mutex_unlock(&g_pack_m);
+        static int delay_ms = -1;                   /* EMOTIONALSENSE_PACK_DELAY_MS: a slow disk, to test the swap hold */
+        if (delay_ms < 0) { const char *d = getenv("EMOTIONALSENSE_PACK_DELAY_MS"); delay_ms = d && *d ? atoi(d) : 0; }
+        if (delay_ms > 0) { struct timespec ts = { delay_ms / 1000, (long)(delay_ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
+        const uint64_t t0 = pack_now_ns();
+        pack_load_job(&job);
+        const uint64_t dt = pack_now_ns() - t0;
+        pthread_mutex_lock(&g_pack_m);
+        g_pj[j].state = 2;
+        g_pack_cpu_ns += dt;
+        if (--g_pj_pending == 0) {
+            g_pack_ready_ns = pack_now_ns() - g_pack_t0;
+            psp_log("tex pack: ready after %.2f s on %d threads: %d textures, %.1f MiB in memory (%d compressed), %d skipped, "
+                    "%.2f s of CPU\n", (double)g_pack_ready_ns / 1e9, g_pj_threads, g_pack_used,
+                    (double)g_pack_bytes / (1024.0 * 1024.0), g_pack_estx, g_pack_unsupported + g_pack_glyph_skipped,
+                    (double)g_pack_cpu_ns / 1e9);
+            pthread_cond_broadcast(&g_pack_cv);
+        }
+        pthread_mutex_unlock(&g_pack_m);
     }
-    if (pack_insert(key, px, w, h) != 0) free(px);
+}
+
+static int pack_job_cmp(const void *a, const void *b) {
+    const vk_pack_job *x = a, *y = b;
+    if (x->key != y->key) return x->key < y->key ? -1 : 1;
+    return y->estx - x->estx;                       /* .estx first, so a key with both keeps it */
+}
+
+static int pack_name_key(const char *name, uint64_t *key, int *estx) {
+    const size_t n = strlen(name);
+    if (n != 20 && n != 21) return 0;
+    if (strcmp(name + 16, ".png") == 0) *estx = 0;
+    else if (strcmp(name + 16, ".estx") == 0) *estx = 1;
+    else return 0;
+    uint64_t k = 0;
+    for (int i = 0; i < 16; i++) {
+        int c = name[i], v;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        else return 0;
+        k = (k << 4) | (uint64_t)v;
+    }
+    *key = k;
+    return 1;
+}
+
+static void pack_add_name(const char *name) {
+    uint64_t key;
+    int estx;
+    if (g_pj_n < PACK_MAX && pack_name_key(name, &key, &estx)) g_pj[g_pj_n++] = (vk_pack_job){ key, estx, 0, 0 };
 }
 
 static void pack_scan(void) {
@@ -1227,38 +1358,87 @@ static void pack_scan(void) {
     HANDLE h = FindFirstFileA(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) pack_load_file(fd.cFileName);
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) pack_add_name(fd.cFileName);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 #else
     DIR *d = opendir(g_pack_dir);
     if (!d) return;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL) pack_load_file(de->d_name);
+    while ((de = readdir(d)) != NULL) pack_add_name(de->d_name);
     closedir(d);
 #endif
+    if (g_pj_n == 0) return;
+    qsort(g_pj, (size_t)g_pj_n, sizeof g_pj[0], pack_job_cmp);
+    int k = 0;                                      /* one job per key */
+    for (int i = 0; i < g_pj_n; i++)
+        if (i == 0 || g_pj[i].key != g_pj[k - 1].key) g_pj[k++] = g_pj[i];
+    g_pj_n = k;
+    g_pj_pending = k;
+
+    int want = 3;
+    const char *te = getenv("EMOTIONALSENSE_PACK_THREADS");
+    if (te && *te) want = atoi(te);
+    if (want < 1) want = 1;
+    if (want > 8) want = 8;
+    const int sync = getenv("EMOTIONALSENSE_PACK_SYNC") && getenv("EMOTIONALSENSE_PACK_SYNC")[0] == '1';
+    g_pack_t0 = pack_now_ns();
+    for (int i = 0; i < want; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pack_worker, NULL) == 0) { pthread_detach(t); g_pj_threads++; }
+    }
+    if (g_pj_threads == 0) pack_worker(NULL);       /* no thread could start: load here, before the first frame */
+    psp_log("tex pack: %d files, loading on %d threads%s\n", k, g_pj_threads, sync ? " (waiting for all of them)" : " in the background");
+    if (sync) {
+        pthread_mutex_lock(&g_pack_m);
+        while (g_pj_pending > 0) pthread_cond_wait(&g_pack_cv, &g_pack_m);
+        pthread_mutex_unlock(&g_pack_m);
+    }
+}
+
+/* The game asked for a texture that is in the pack and not loaded yet: take its file next. */
+static void pack_want(uint64_t key) {
+    int lo = 0, hi = g_pj_n - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (g_pj[mid].key == key) { __atomic_store_n(&g_pj[mid].wanted, 1, __ATOMIC_RELAXED); return; }
+        if (g_pj[mid].key < key) lo = mid + 1; else hi = mid - 1;
+    }
 }
 
 static vk_pack_entry *pack_lookup(uint64_t key, int w, int h) {
     uint32_t i = pack_slot(key);
     for (int probe = 0; probe < 64; probe++, i = (i + 1u) & (PACK_MAX - 1u)) {
         vk_pack_entry *e = &g_pack[i];
-        if (e->state == 0) return NULL;
+        if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == 0) break;
         if (e->key != key) continue;
         if (w <= 0 || h <= 0 || e->w < w || e->h < h ||
             e->w % w || e->h % h || e->w / w != e->h / h) {
             g_pack_skipped++;
             return NULL;
         }
+        /* ready in this very scene and the scene is a song: the swap waits for the next scene */
+        if (g_scene_last == 3 && e->ready_gen == __atomic_load_n(&g_scene_gen, __ATOMIC_RELAXED)) { g_pack_held++; return NULL; }
         return e;
     }
+    if (__atomic_load_n(&g_pj_pending, __ATOMIC_RELAXED) > 0) pack_want(key);
     return NULL;
 }
 
 void psp_tex_pack_report(FILE *f) {
-    if (!f || (g_pack_used == 0 && g_pack_skipped == 0)) return;
-    fprintf(f, "tex pack: %d textures, %.1f MiB decoded, %d skipped\n",
-            g_pack_used, (double)g_pack_bytes / (1024.0 * 1024.0), g_pack_skipped);
+    if (!f || (g_pack_used == 0 && g_pack_skipped == 0 && g_pj_n == 0)) return;
+    pthread_mutex_lock(&g_pack_m);
+    fprintf(f, "tex pack: %d textures (%d compressed), %.1f MiB in memory, %d skipped (%d the GPU cannot sample, %d repainted by the "
+               "button rules), %d never matched a size, %d lookups held back during a song; %s\n",
+            g_pack_used, g_pack_estx, (double)g_pack_bytes / (1024.0 * 1024.0), g_pack_unsupported + g_pack_glyph_skipped,
+            g_pack_unsupported, g_pack_glyph_skipped, g_pack_skipped, g_pack_held,
+            g_pj_pending ? "still loading at exit" : "loading finished");
+    if (!g_pj_pending && g_pack_t0)
+        fprintf(f, "tex pack: loaded in %.2f s on %d threads (%.2f s of CPU), in the background of the game\n",
+                (double)g_pack_ready_ns / 1e9, g_pj_threads, (double)g_pack_cpu_ns / 1e9);
+    pthread_mutex_unlock(&g_pack_m);
+    fprintf(f, "tex images: %.1f MiB alive at exit, %.1f MiB at the peak (the formats' sizes; the driver pads)\n",
+            (double)g_tex_gpu_now / (1024.0 * 1024.0), (double)g_tex_gpu_peak / (1024.0 * 1024.0));
 }
 
 /* ---- Button glyphs -------------------------------------------------------
@@ -1283,6 +1463,12 @@ void psp_render_set_glyph_map(const psp_glyph_map *m) {
     if (m) g_gmap[nxt] = *m; else memset(&g_gmap[nxt], 0, sizeof g_gmap[nxt]);
     __sync_synchronize();
     g_gmap_cur = nxt;
+}
+
+int psp_render_glyph_key(uint64_t key) {
+    for (int i = 0; i < g_glyph_n; i++)
+        if (g_glyph_rules[i].key == key) return 1;
+    return 0;
 }
 
 static int glyph_has_rule(uint64_t key, int w, int h) {
@@ -1705,6 +1891,7 @@ static void *up_worker(void *arg) {
             for (int probe = 0; probe < 64 && !placed; probe++, i = (i + 1u) & (UP_MAX - 1u)) {
                 if (g_up[i].state == 0) {
                     g_up[i].key = key; g_up[i].px = out; g_up[i].w = w * 4; g_up[i].h = h * 4;
+                    g_up[i].fmt = PSP_TEXFMT_RGBA; g_up[i].tag = PACK_TAG_UP; g_up[i].bytes = bytes;
                     __atomic_store_n(&g_up[i].state, 1, __ATOMIC_RELEASE);
                     placed = 1;
                 }
@@ -1777,6 +1964,10 @@ void psp_tex_upscale_report(FILE *f) {
 }
 
 static int resolve_texture(const psp_draw_state *st) {
+    {   /* scene changes, for holding a pack swap back during a song */
+        const uint32_t sc = psp_scene_now();
+        if (sc != g_scene_last) { g_scene_last = sc; __atomic_add_fetch(&g_scene_gen, 1u, __ATOMIC_RELAXED); }
+    }
     if (st->clear || !st->tex_enable) {
         g_tex_cache[g_dummy_white_slot].batch_used = g_batch_id;
         return g_dummy_white_slot;
@@ -1864,10 +2055,17 @@ static int resolve_texture(const psp_draw_state *st) {
     if (!pack && up_eligible(st) && !(pack = up_lookup(pkey))) up_note(st, pkey);
     /* A pack texture larger than one staging slot (12 MiB with frames in flight) cannot be uploaded:
      * use the game's own texture instead of writing past the slot. */
-    if (pack && (uint64_t)pack->w * (uint64_t)pack->h * 4u > g_tex_cap) pack = NULL;
+    if (pack && pack->fmt != PSP_TEXFMT_RGBA && glyph_swap) {   /* the button rules repaint RGBA: no blocks to paint on */
+        if (!g_pack_glyph_skipped++)
+            psp_log("tex pack: a compressed file for a texture the button rules repaint is skipped (the converter leaves those as PNG)\n");
+        pack = NULL;
+    }
+    if (pack && pack->bytes > g_tex_cap) pack = NULL;
     int up_w = pack ? pack->w : st->tex_w;
     int up_h = pack ? pack->h : st->tex_h;
     int uv_scale = pack ? up_w / st->tex_w : 1;
+    const int pfmt = pack ? pack->fmt : PSP_TEXFMT_RGBA;
+    const int psrc = pack ? pack->tag : 0;
 
     int match_same_geom = -1;
     for (int i = 2; i < MAX_TEX_CACHE; i++) {
@@ -1879,7 +2077,7 @@ static int resolve_texture(const psp_draw_state *st) {
             e->tex_h == st->tex_h &&
             e->tex_fmt == st->tex_fmt &&
             e->tex_swizzle == st->tex_swizzle &&
-            (e->uv_scale > 0 ? e->uv_scale : 1) == uv_scale) {      /* the original of a texture whose upscale is ready is not a hit */
+            (e->uv_scale > 0 ? e->uv_scale : 1) == uv_scale && e->img_src == psrc) {   /* the original of a texture whose upscale or pack file is ready is not a hit */
             if (e->clut_meta == clut_meta &&
                 e->clut_hash == clut_hash &&
                 e->data_hash == data_hash) {
@@ -1887,26 +2085,27 @@ static int resolve_texture(const psp_draw_state *st) {
                 e->batch_used = g_batch_id;
                 return i;
             }
-            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && !xj_pinned(e))
+            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && e->img_fmt == pfmt && !xj_pinned(e))
                 match_same_geom = i;
         }
     }
 
-    uint32_t bytes_needed = (uint32_t)up_w * (uint32_t)up_h * 4u;
-    uint32_t aligned_off = (g_tex_staging_off + 3u) & ~3u;
+    uint32_t bytes_needed = pack ? (uint32_t)pack->bytes : (uint32_t)up_w * (uint32_t)up_h * 4u;
+    const uint32_t al = pfmt != PSP_TEXFMT_RGBA ? 15u : 3u;       /* a block copy starts on a multiple of the 16-byte block */
+    uint32_t aligned_off = (g_tex_staging_off + al) & ~al;
     if (aligned_off + bytes_needed > g_tex_cap || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
         vk_flush();
-        aligned_off = (g_tex_staging_off + 3u) & ~3u;
+        aligned_off = (g_tex_staging_off + al) & ~al;
     }
 
-    int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h);
+    int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h, pfmt);
     if (slot < 0) return g_dummy_white_slot;
 
     /* Decode texture into staging buffer */
     uint32_t *dst = (uint32_t *)(g_tex_staging_ptr + aligned_off);
     int w = st->tex_w, h = st->tex_h;
     if (pack) {
-        memcpy(dst, pack->px, (size_t)up_w * (size_t)up_h * 4u);
+        memcpy(dst, pack->px, (size_t)pack->bytes);
     } else if (!st->tex_swizzle && st->tex_fmt == PSP_TPSM_8888) {
         for (int y = 0; y < h; y++) {
             uint32_t row_addr = st->tex_addr + (uint32_t)(y * st->tex_bw) * 4u;
@@ -1958,6 +2157,7 @@ static int resolve_texture(const psp_draw_state *st) {
     e->last_used = ++g_use_tick;
     e->batch_used = g_batch_id;
     e->uv_scale = uv_scale;
+    e->img_src = psrc;
     return slot;
 }
 
@@ -2432,6 +2632,13 @@ VkPhysicalDeviceProperties chosen_props;
     VkPhysicalDeviceFeatures avail_feats;
     vkGetPhysicalDeviceFeatures(g_phys, &avail_feats);
     g_precise_query = avail_feats.occlusionQueryPrecise ? 1 : 0;
+    {   /* compressed pack files (round 41g): BC7 on desktop GPUs, ASTC on phones; EMOTIONALSENSE_TEX_COMPRESSED=0 refuses both */
+        const char *tc = getenv("EMOTIONALSENSE_TEX_COMPRESSED");
+        const int on = !(tc && tc[0] == '0');
+        g_gpu_bc7 = on && avail_feats.textureCompressionBC ? 1 : 0;
+        g_gpu_astc = on && avail_feats.textureCompressionASTC_LDR ? 1 : 0;
+        psp_report("vulkan: compressed textures: BC7 %s, ASTC 4x4 %s\n", g_gpu_bc7 ? "yes" : "no", g_gpu_astc ? "yes" : "no");
+    }
 
     uint32_t qcount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &qcount, NULL);
@@ -2508,7 +2715,9 @@ VkPhysicalDeviceProperties chosen_props;
         .pQueuePriorities = &qprio
     };
     VkPhysicalDeviceFeatures req_feats = {
-        .occlusionQueryPrecise = g_precise_query ? VK_TRUE : VK_FALSE
+        .occlusionQueryPrecise = g_precise_query ? VK_TRUE : VK_FALSE,
+        .textureCompressionBC = g_gpu_bc7 ? VK_TRUE : VK_FALSE,
+        .textureCompressionASTC_LDR = g_gpu_astc ? VK_TRUE : VK_FALSE
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

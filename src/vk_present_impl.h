@@ -391,9 +391,9 @@ static void xj_publish(uint64_t vb) {
             if (u->sx == 0 && u->sy == 0 && !u->eff && !g_xj_log_all) continue;
             int slot = -1;
             for (int k = 0; k < r->nc; k++) if (u->first >= r->c[k].first && u->first < r->c[k].first + r->c[k].count) { slot = r->c[k].tex_slot; break; }
-            fprintf(g_xj_log, "U %llu %08x %.3f %.3f %.3f %.3f %.3f %.3f %d %d %.3f %.3f %d\n", (unsigned long long)vb,
+            fprintf(g_xj_log, "U %llu %08x %.3f %.3f %.3f %.3f %.3f %.3f %d %d %.3f %.3f %d %d\n", (unsigned long long)vb,
                     slot >= 0 ? g_tex_cache[slot].tex_addr : 0u, (double)u->x0, (double)u->y0, (double)u->x1, (double)u->y1,
-                    (double)u->sx, (double)u->sy, (int)u->lane, (int)u->has_d, (double)u->dx, (double)u->dy, (int)u->eff);
+                    (double)u->sx, (double)u->sy, (int)u->lane, (int)u->has_d, (double)u->dx, (double)u->dy, (int)u->eff, (int)u->grow);
         }
         fflush(g_xj_log);
     }
@@ -940,7 +940,7 @@ static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi, flo
         if (u->sx == 0.f && u->sy == 0.f) continue;
         float sh[2];
         hfps_shift(u, &j->mo, phi, sh);
-        for (uint32_t k = 0; k < u->count; k++) { dst[u->first + k].x += sh[0]; dst[u->first + k].y += sh[1]; }
+        for (uint32_t k = 0; k < u->count; k++) { dst[u->first + k].x += sh[0]; dst[u->first + k].y += hfps_vtx_dy(u, phi, dst[u->first + k].y, sh[1]); }
     }
     /* effects: between the frame before (tfx 0) and this one (tfx 1): position, size and colour */
     if (j->nfx > 0) {

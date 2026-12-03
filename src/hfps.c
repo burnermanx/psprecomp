@@ -11,6 +11,7 @@
 #define HASH_SIZE  2048
 #define MAX_CHAIN  64
 #define MAX_UNITS  16384
+#define NEWBORN_Y  12.0f      /* a unit first seen with its top above this (just entered the lane) and the lane's texture moves with it */
 
 uint64_t hfps_key(uint64_t state, uint32_t nverts, float w, float h, float u0, float v0) {
     uint64_t k = state * 0x9E3779B97F4A7C15ull;
@@ -26,7 +27,7 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
     /* shortcut: fixed scratch, one planner at a time (the guest thread, under the journal lock) */
     static int16_t head[HASH_SIZE], next[MAX_UNITS];
     static uint8_t claimed[MAX_UNITS], done[MAX_UNITS];
-    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; }
+    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; cur[i].grow = 0; }
     const int lane_on = mo && mo->active && mo->vy > 0.05f;
     if (!prev || nprev <= 0 || (!lane_on && !generic)) return 0;
     if (nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
@@ -87,12 +88,68 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
             }
         }
     }
+    /* Round 42e3: a long note's body is cut by the lane's edge (the game clamps its quad at the top of the screen while it enters, and at the
+     * bottom while it is held or goes past): the clamped edge stays put, the other moves by the lane's step, so the size changes every frame and
+     * no key matches. Left alone it repeated (or, as an "effect", lagged a frame behind the caps that do move): the body's edge was up to 2 vblanks
+     * behind its own cap. Same texture and state, same columns, one edge exactly where it was and the other a lane step on: that edge moves. */
+    static int grow_off = -1;  /* EMOTIONALSENSE_HFPS_GROW=0: without the long-note bodies' edge rule (the 42e2 planner), for comparison */
+    if (grow_off < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_GROW"); grow_off = e && *e == '0'; }
+    if (!off && !grow_off && lane_on) {
+        int undone = 0;
+        for (int i = 0; i < ncur; i++) undone += !done[i];
+        for (int i = 0; i < ncur && undone <= 128; i++) {
+            hfps_unit *u = &cur[i];
+            if (done[i] || !u->skey) continue;
+            int best = -1, bg = 0;
+            float best_err = 1e30f;
+            for (int j = 0; j < nprev; j++) {
+                const hfps_unit *p = &prev[j];
+                if (claimed[j] || p->skey != u->skey || absf(p->x0 - u->x0) > 0.6f || absf(p->x1 - u->x1) > 0.6f) continue;
+                const float d0 = u->y0 - p->y0, d1 = u->y1 - p->y1;
+                int g = 0; float e = 0;
+                if (absf(d1) <= 0.05f && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }
+                else if (absf(d0) <= 0.05f && absf(d1 - mo->vy) <= LANE_TOL && d1 > 0.5f * mo->vy) { g = 2; e = absf(d1 - mo->vy); }
+                if (g && e < best_err) { best_err = e; best = j; bg = g; }
+            }
+            if (best < 0) continue;
+            claimed[best] = 1; done[i] = 1;
+            u->dx = 0; u->dy = bg == 1 ? u->y0 - prev[best].y0 : u->y1 - prev[best].y1; u->has_d = 1;
+            u->sy = mo->vy; u->lane = 1; u->grow = (uint8_t)bg; moved++;
+        }
+    }
+    /* The first frame a piece of a note is on screen has no frame before to match: it sat still while the notes beside it moved (a long
+     * note's cap or body entering at the top, measured 4.7 px behind at the end of the frame). One that enters at the top, with the texture
+     * and state of a unit that moved with the lane in this same frame, is a lane unit too. */
+    if (!off && !grow_off && lane_on && moved > 0) {
+        uint64_t seen[32];
+        int ns = 0;
+        for (int i = 0; i < ncur && ns < 32; i++) {
+            if (!cur[i].lane || !cur[i].skey) continue;
+            int k = 0;
+            while (k < ns && seen[k] != cur[i].skey) k++;
+            if (k == ns) seen[ns++] = cur[i].skey;
+        }
+        for (int i = 0; i < ncur; i++) {
+            hfps_unit *u = &cur[i];
+            if (done[i] || !u->skey || u->y0 > NEWBORN_Y || u->y1 < 0.f) continue;
+            int k = 0;
+            while (k < ns && seen[k] != u->skey) k++;
+            if (k < ns) { u->sy = mo->vy; u->lane = 1; moved++; }
+        }
+    }
     return moved;
+}
+
+float hfps_vtx_dy(const hfps_unit *u, float phi, float y, float dy) {
+    if (!u->grow) return dy;
+    const float s = u->sy * phi;
+    if (u->grow == 1) return absf(y - u->y0) < 0.01f ? (s < u->y1 - u->y0 ? s : u->y1 - u->y0) : 0.f;
+    return absf(y - u->y1) < 0.01f ? s : 0.f;
 }
 
 void hfps_shift(const hfps_unit *u, const hfps_motion *mo, float phi, float out[2]) {
     out[0] = u->sx * phi; out[1] = u->sy * phi;
-    if (u->lane && mo && out[1] > 0) {
+    if (u->lane && !u->grow && mo && out[1] > 0) {
         /* a note is gone once judged: never past the judgment line (a unit already below it falls on) */
         const float cy = 0.5f * (u->y0 + u->y1), room = mo->line_y - cy;
         if (room >= 0 && out[1] > room) out[1] = room;

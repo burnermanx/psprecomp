@@ -30,6 +30,22 @@ int main(void) {
     near.y0 = 210; near.y1 = 219;                  /* already below the line: it falls on */
     hfps_shift(&near, &lane, 1.0f, s);
     REQUIRE(fabsf(s[1] - 3.587f) < 1e-4f);
+    /* round 42e3: a long note's body cut by the lane's edge: the size changes every frame (a new key), one edge stays and the other moves by the
+     * lane step; only that edge's vertices are shifted, and never past the edge that stays */
+    {
+        hfps_unit bp[2] = { mk(11, 273, 0.f, 31, 40.f), mk(12, 273, 100.f, 31, 107.f) }, bc[2] = { mk(21, 273, 0.f, 31, 44.5f), mk(22, 273, 103.9f, 31, 103.1f) };
+        for (int i = 0; i < 2; i++) { bp[i].skey = 5; bc[i].skey = 5; }
+        REQUIRE(hfps_plan(bc, 2, bp, 2, &lane, 0) == 2);
+        REQUIRE(bc[0].grow == 2 && bc[0].lane && fabsf(bc[0].sy - 3.587f) < 1e-4f);     /* top stays at 0, the bottom edge moves */
+        REQUIRE(bc[1].grow == 1 && bc[1].lane);                                          /* bottom stays at 207, the top edge moves */
+        REQUIRE(fabsf(hfps_vtx_dy(&bc[0], 1.f, 0.f, 3.587f)) < 1e-6f && fabsf(hfps_vtx_dy(&bc[0], 1.f, 44.5f, 3.587f) - 3.587f) < 1e-4f);
+        REQUIRE(fabsf(hfps_vtx_dy(&bc[1], 1.f, 207.f, 3.587f)) < 1e-6f && fabsf(hfps_vtx_dy(&bc[1], 1.f, 103.9f, 3.587f) - 3.587f) < 1e-4f);
+        REQUIRE(fabsf(hfps_vtx_dy(&bc[1], 40.f, 103.9f, 3.587f) - 103.1f) < 1e-3f);      /* the top edge stops at the bottom one */
+        /* a unit whose both edges moved is the ordinary lane note, not a grower; a size change with no fixed edge matches nothing */
+        hfps_unit np[1] = { mk(31, 273, 50.f, 31, 30.f) }, nc[1] = { mk(32, 273, 54.5f, 31, 33.f) };
+        np[0].skey = nc[0].skey = 5;
+        REQUIRE(hfps_plan(nc, 1, np, 1, &lane, 0) == 0 && !nc[0].grow);
+    }
     /* without motion and without generic nothing moves */
     REQUIRE(hfps_plan(cur, 4, prev, 3, &none, 0) == 0);
     /* a menu slide: a step repeated in two frames in a row is kept, a first step is not */

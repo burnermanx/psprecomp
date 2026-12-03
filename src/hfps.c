@@ -11,6 +11,7 @@
 #define HASH_SIZE  2048
 #define MAX_CHAIN  64
 #define MAX_UNITS  16384
+#define GATE_ERR   16.0f      /* the first sweep of the matcher takes only candidates this near the unit's expected place */
 #define NEWBORN_Y  12.0f      /* a unit first seen with its top above this (just entered the lane) and the lane's texture moves with it */
 
 uint64_t hfps_key(uint64_t state, uint32_t nverts, float w, float h, float u0, float v0) {
@@ -27,7 +28,7 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
     /* shortcut: fixed scratch, one planner at a time (the guest thread, under the journal lock) */
     static int16_t head[HASH_SIZE], next[MAX_UNITS];
     static uint8_t claimed[MAX_UNITS], done[MAX_UNITS];
-    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; cur[i].grow = 0; }
+    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; cur[i].grow = 0; cur[i].capy = 0; }
     const int lane_on = mo && mo->active && mo->vy > 0.05f;
     if (!prev || nprev <= 0 || (!lane_on && !generic)) return 0;
     if (nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
@@ -44,10 +45,20 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
      * same texture and a size within 0.25 px) in one frame of every 6 or 7, was then no mover, and the journal of that frame had none
      * (the present showed the raw frame, behind the extrapolated ones). Same texture and state (skey) and a size within 0.6 px: the same
      * sprite. A linear scan, so only when there are few of them. */
-    for (int pass = 0; pass < 2; pass++)
+    /* Round 0.3.1: the matcher sweeps four times: key then loose (pass 1), each first with only the candidates whose error is plausible (GATE_ERR), then
+     * with any. A long note whose tail cap enters at the top has the key of the cap at the bottom of another note, and as the first unit in the list it
+     * took that cap's only match (an error of 59 px, inside MAX_STEP), leaving the cap that really moved with no match, so it stood still for a vblank
+     * and jumped (measured in the lateral long notes of 3.2T/4.2T/6.2T, notes with only a few units of one texture). */
+    static int v31_off = -1;   /* EMOTIONALSENSE_HFPS_V031=0: without the round 0.3.1 rules (gated sweeps, the bottom clamp), for comparison */
+    if (v31_off < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_V031"); v31_off = e && *e == '0'; }
+    int ndone0 = 0;
+    for (int sweep = 0; sweep < 4; sweep++) {
+    const int pass = sweep & 1, gated = sweep < 2;
+    if ((off || v31_off) && gated) continue;
+    if (sweep == 1) { for (int i = 0; i < ncur; i++) ndone0 += !done[i]; if (ndone0 > 64) continue; }
     for (int i = 0; i < ncur; i++) {
         hfps_unit *u = &cur[i];
-        if (pass == 1 && (off || done[i] || !u->skey || unmatched > 64)) continue;
+        if (done[i] || (pass == 1 && (off || !u->skey || (!gated && unmatched > 64)))) continue;
         const unsigned h = (unsigned)(u->key >> 7) & (HASH_SIZE - 1);
         int best = -1, chain = 0;
         float best_err = 1e30f, bdx = 0, bdy = 0;
@@ -62,9 +73,10 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
             float e = absf(dx) + absf(dy);
             if (lane_on) { const float el = absf(dx) + absf(dy - mo->vy); if (el < e) e = el; }
             if (p->has_d) { const float ep = absf(dx - p->dx) + absf(dy - p->dy); if (ep < e) e = ep; }
+            if (gated && e > GATE_ERR) continue;
             if (e < best_err) { best_err = e; best = j; bdx = dx; bdy = dy; }
         }
-        if (best < 0) { if (pass == 0) unmatched++; continue; }
+        if (best < 0) { if (sweep == 2) unmatched++; continue; }
         done[i] = 1;
         claimed[best] = 1;
         const hfps_unit *p = &prev[best];
@@ -88,13 +100,17 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
             }
         }
     }
+    }
     /* Round 42e3: a long note's body is cut by the lane's edge (the game clamps its quad at the top of the screen while it enters, and at the
      * bottom while it is held or goes past): the clamped edge stays put, the other moves by the lane's step, so the size changes every frame and
      * no key matches. Left alone it repeated (or, as an "effect", lagged a frame behind the caps that do move): the body's edge was up to 2 vblanks
      * behind its own cap. Same texture and state, same columns, one edge exactly where it was and the other a lane step on: that edge moves. */
     static int grow_off = -1;  /* EMOTIONALSENSE_HFPS_GROW=0: without the long-note bodies' edge rule (the 42e2 planner), for comparison */
     if (grow_off < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_GROW"); grow_off = e && *e == '0'; }
+    /* Round 0.3.1: where the game clamps a body at the bottom: the clamp the held bodies of the frame before sit on, else 8 px under the judgment line (207 with 199) */
+    float clamp_y = mo ? mo->line_y + 8.f : 0.f;
     if (!off && !grow_off && lane_on) {
+        for (int j = 0; j < nprev; j++) if (prev[j].grow == 1) clamp_y = prev[j].y1;
         int undone = 0;
         for (int i = 0; i < ncur; i++) undone += !done[i];
         for (int i = 0; i < ncur && undone <= 128; i++) {
@@ -107,14 +123,26 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
                 if (claimed[j] || p->skey != u->skey || absf(p->x0 - u->x0) > 0.6f || absf(p->x1 - u->x1) > 0.6f) continue;
                 const float d0 = u->y0 - p->y0, d1 = u->y1 - p->y1;
                 int g = 0; float e = 0;
-                if (absf(d1) <= 0.05f && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }
+                /* a body that has just grown to span the lane (top at 0, bottom on the clamp): nothing of it moves until its tail comes in */
+                if (!v31_off && absf(d0) <= 0.05f && u->y0 <= 0.05f && absf(u->y1 - clamp_y) <= 0.05f && d1 >= -0.05f && d1 <= mo->vy + LANE_TOL) { g = 4; e = 0.f; }
+                else if (absf(d1) <= 0.05f && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }
                 else if (absf(d0) <= 0.05f && absf(d1 - mo->vy) <= LANE_TOL && d1 > 0.5f * mo->vy) { g = 2; e = absf(d1 - mo->vy); }
+                /* the frame a body reaches the bottom clamp: its bottom edge got there (by up to a full step), its top edge moved by one */
+                else if (!v31_off && absf(u->y1 - clamp_y) <= 0.05f && d1 >= -0.05f && d1 <= mo->vy + LANE_TOL && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }
                 if (g && e < best_err) { best_err = e; best = j; bg = g; }
             }
             if (best < 0) continue;
             claimed[best] = 1; done[i] = 1;
+            if (bg == 4) { u->has_d = 1; continue; }
             u->dx = 0; u->dy = bg == 1 ? u->y0 - prev[best].y0 : u->y1 - prev[best].y1; u->has_d = 1;
             u->sy = mo->vy; u->lane = 1; u->grow = (uint8_t)bg; moved++;
+        }
+        /* a tall lane unit (a body: the notes' caps are under 16 px) that would pass the bottom clamp within the vblank: its bottom edge stops there */
+        for (int i = 0; i < ncur; i++) {
+            hfps_unit *u = &cur[i];
+            if (v31_off || !u->lane || u->grow || u->y1 - u->y0 < 16.f) continue;
+            if (absf(u->y1 - clamp_y) <= 0.05f) u->grow = 1;     /* matched as an ordinary mover though it sits on the clamp: only its top moves */
+            else if (u->y1 < clamp_y && u->y1 + u->sy > clamp_y) { u->grow = 3; u->capy = clamp_y; }
         }
     }
     /* The first frame a piece of a note is on screen has no frame before to match: it sat still while the notes beside it moved (a long
@@ -142,6 +170,7 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
 
 float hfps_vtx_dy(const hfps_unit *u, float phi, float y, float dy) {
     if (!u->grow) return dy;
+    if (u->grow == 3) { const float lim = u->capy - y; return dy < lim ? dy : (lim > 0.f ? lim : 0.f); }
     const float s = u->sy * phi;
     if (u->grow == 1) return absf(y - u->y0) < 0.01f ? (s < u->y1 - u->y0 ? s : u->y1 - u->y0) : 0.f;
     return absf(y - u->y1) < 0.01f ? s : 0.f;

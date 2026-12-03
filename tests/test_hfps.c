@@ -46,6 +46,32 @@ int main(void) {
         np[0].skey = nc[0].skey = 5;
         REQUIRE(hfps_plan(nc, 1, np, 1, &lane, 0) == 0 && !nc[0].grow);
     }
+    /* round 0.3.1: a tail cap entering at the top has the key of another note's bottom cap and comes first in the list: it must not take that
+     * cap's match (a 59 px "step"); the cap that really moved by the lane step keeps it */
+    {
+        hfps_unit sp[1] = { mk(41, 311, 61.875f, 67, 2) }, sc[2] = { mk(41, 311, 3.f, 67, 2), mk(41, 311, 66.625f, 67, 2) };
+        sp[0].skey = sc[0].skey = sc[1].skey = 6;
+        hfps_motion m = { .active = 1, .vy = 4.671f, .line_y = 199.f };
+        REQUIRE(hfps_plan(sc, 2, sp, 1, &m, 0) == 2 && !sc[0].has_d && sc[1].has_d && sc[1].lane && fabsf(sc[1].sy - 4.671f) < 1e-4f);   /* the entering cap is a newborn lane unit */
+    }
+    /* round 0.3.1: a body that reaches the bottom clamp (207 = 199 + 8): the frame it gets there (its bottom moved less than a step) its top edge
+     * moves and the bottom stays; the frame before, with the bottom going to cross it, both edges move and the bottom stops at the clamp */
+    {
+        hfps_unit bp[1] = { mk(51, 311, 143.4f, 67, 61.66f) }, bc[1] = { mk(52, 311, 147.9f, 67, 59.1f) };
+        bp[0].skey = bc[0].skey = 7;
+        REQUIRE(hfps_plan(bc, 1, bp, 1, &lane, 0) == 1 && bc[0].grow == 1 && bc[0].lane);
+        hfps_unit b3[1] = { mk(56, 311, 103.9f, 67, 103.1f) };     /* the same, by a full step (matched loosely by size): still a top-edge grower */
+        hfps_unit b4[1] = { mk(57, 311, 100.f, 67, 103.1f) };
+        b3[0].skey = b4[0].skey = 9;
+        REQUIRE(hfps_plan(b3, 1, b4, 1, &lane, 0) == 1 && b3[0].grow == 1);
+        hfps_unit f0[1] = { mk(58, 311, 0.f, 67, 203.f) }, f1[1] = { mk(59, 311, 0.f, 67, 207.f) };     /* spans the lane now: still */
+        f0[0].skey = f1[0].skey = 10;
+        REQUIRE(hfps_plan(f1, 1, f0, 1, &lane, 0) == 0 && f1[0].has_d && !f1[0].lane && f1[0].sy == 0.f);
+        hfps_unit c2[1] = { mk(54, 311, 105.f, 67, 100.f) }, p2[1] = { mk(55, 311, 100.f, 67, 100.f) };
+        p2[0].skey = c2[0].skey = 8;
+        REQUIRE(hfps_plan(c2, 1, p2, 1, &lane, 0) == 1 && c2[0].grow == 3 && fabsf(c2[0].capy - 207.f) < 1e-4f);
+        REQUIRE(fabsf(hfps_vtx_dy(&c2[0], 1.f, 105.f, 3.587f) - 3.587f) < 1e-4f && fabsf(hfps_vtx_dy(&c2[0], 1.f, 205.f, 3.587f) - 2.f) < 1e-4f);
+    }
     /* without motion and without generic nothing moves */
     REQUIRE(hfps_plan(cur, 4, prev, 3, &none, 0) == 0);
     /* a menu slide: a step repeated in two frames in a row is kept, a first step is not */

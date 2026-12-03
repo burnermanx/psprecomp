@@ -557,10 +557,30 @@ static int probe_gamescope(char *raw, size_t rawsz, const char **why) {
     close_fn xc = x11 ? (close_fn)dlsym(x11, "XCloseDisplay") : NULL;
     void *dpy = xo ? xo(dn) : NULL;
     if (!dpy) { *why = "gamescope, but libX11 or the X display is not usable"; return -1; }
-    const long en = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_ENABLED"), cap = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_CAPABLE"),
-               fb = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_FEEDBACK");
+    long en = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_ENABLED"), cap = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_CAPABLE"),
+         fb = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_FEEDBACK");
     if (xc) xc(dpy);
-    snprintf(raw, rawsz, "GAMESCOPE_VRR_ENABLED=%ld GAMESCOPE_VRR_CAPABLE=%ld GAMESCOPE_VRR_FEEDBACK=%ld (-1 absent)", en, cap, fb);
+    char from[24] = "";
+    if (en < 0) {
+        /* Round 42e3: gamescope sets these on the root of its *primary* Xwayland (the one Steam's client runs on); a game started by
+         * Steam runs on the second one (STEAM_GAME_DISPLAY_0), where they are absent (measured with gamescope 3.17 --xwayland-count 2:
+         * DISPLAY=:2 has them, :3 does not). Look at the other X displays of this session, :0 to :9, for a root that has them. */
+        for (int n = 0; n < 10 && en < 0; n++) {
+            char name[16], sock[48];
+            snprintf(name, sizeof name, ":%d", n);
+            snprintf(sock, sizeof sock, "/tmp/.X11-unix/X%d", n);
+            if (strcmp(name, dn) == 0 || access(sock, F_OK) != 0) continue;
+            void *d2 = xo(name);
+            if (!d2) continue;
+            const long e2 = probe_x_prop(x11, d2, "GAMESCOPE_VRR_ENABLED");
+            if (e2 >= 0) {
+                en = e2; cap = probe_x_prop(x11, d2, "GAMESCOPE_VRR_CAPABLE"); fb = probe_x_prop(x11, d2, "GAMESCOPE_VRR_FEEDBACK");
+                snprintf(from, sizeof from, " from %s", name);
+            }
+            if (xc) xc(d2);
+        }
+    }
+    snprintf(raw, rawsz, "GAMESCOPE_VRR_ENABLED=%ld GAMESCOPE_VRR_CAPABLE=%ld GAMESCOPE_VRR_FEEDBACK=%ld (-1 absent)%s", en, cap, fb, from);
     const int r = vrr_gamescope(en, cap);
     if (r < 0) *why = "gamescope, but the X display has no GAMESCOPE_VRR_ENABLED (not gamescope's X server)";
     return r;

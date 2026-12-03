@@ -27,6 +27,7 @@ typedef struct {
     uint32_t first, count;      /* its vertices in the journal */
     uint8_t  has_d;
     uint8_t  lane;              /* moves with the lane model: cut at the judgment line */
+    uint64_t skey;              /* texture, state and vertex count only (round 42e2: a sprite whose drawn size or texture rectangle changed a little) */
     uint64_t ekey;              /* identity without the size: texture, state, texture coordinates (a sprite that scales keeps it) */
     uint32_t pfirst;            /* eff: where the same unit's vertices were in the frame before */
     uint8_t  eff;               /* an effect: position, size or colour changed since the frame before, drawn between the two */

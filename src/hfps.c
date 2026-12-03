@@ -25,25 +25,36 @@ static float absf(float a) { return a < 0 ? -a : a; }
 int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const hfps_motion *mo, int generic) {
     /* shortcut: fixed scratch, one planner at a time (the guest thread, under the journal lock) */
     static int16_t head[HASH_SIZE], next[MAX_UNITS];
-    static uint8_t claimed[MAX_UNITS];
+    static uint8_t claimed[MAX_UNITS], done[MAX_UNITS];
     for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; }
     const int lane_on = mo && mo->active && mo->vy > 0.05f;
     if (!prev || nprev <= 0 || (!lane_on && !generic)) return 0;
-    if (nprev > MAX_UNITS) return 0;
+    if (nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
     for (int i = 0; i < HASH_SIZE; i++) head[i] = -1;
     for (int i = 0; i < nprev; i++) {
         const unsigned h = (unsigned)(prev[i].key >> 7) & (HASH_SIZE - 1);
         next[i] = head[h]; head[h] = (int16_t)i; claimed[i] = 0;
     }
-    int moved = 0;
+    int moved = 0, unmatched = 0;
+    static int off = -1;       /* EMOTIONALSENSE_HFPS_HOLD=0: the 42e planner, for comparison */
+    if (off < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_HOLD"); off = e && *e == '0'; }
+    memset(done, 0, (size_t)ncur);
+    /* Round 42e2: pass 1 takes the units pass 0 did not match. The lane's note changed `key` (drawn size or texture coordinates, measured: the
+     * same texture and a size within 0.25 px) in one frame of every 6 or 7, was then no mover, and the journal of that frame had none
+     * (the present showed the raw frame, behind the extrapolated ones). Same texture and state (skey) and a size within 0.6 px: the same
+     * sprite. A linear scan, so only when there are few of them. */
+    for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < ncur; i++) {
         hfps_unit *u = &cur[i];
+        if (pass == 1 && (off || done[i] || !u->skey || unmatched > 64)) continue;
         const unsigned h = (unsigned)(u->key >> 7) & (HASH_SIZE - 1);
         int best = -1, chain = 0;
         float best_err = 1e30f, bdx = 0, bdy = 0;
-        for (int j = head[h]; j >= 0 && chain < MAX_CHAIN; j = next[j], chain++) {
+        for (int j = pass ? 0 : head[h]; j >= 0 && chain < (pass ? MAX_UNITS : MAX_CHAIN); j = pass ? (j + 1 < nprev ? j + 1 : -1) : next[j], chain++) {
             const hfps_unit *p = &prev[j];
-            if (claimed[j] || p->key != u->key) continue;
+            if (claimed[j]) continue;
+            if (pass == 0 ? p->key != u->key
+                          : p->skey != u->skey || absf((p->x1 - p->x0) - (u->x1 - u->x0)) > 0.6f || absf((p->y1 - p->y0) - (u->y1 - u->y0)) > 0.6f) continue;
             const float dx = u->x0 - p->x0, dy = u->y0 - p->y0;
             if (absf(dx) > MAX_STEP || absf(dy) > MAX_STEP) continue;
             /* the nearest of the hypotheses: still, the lane, the step it had last time */
@@ -52,7 +63,8 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
             if (p->has_d) { const float ep = absf(dx - p->dx) + absf(dy - p->dy); if (ep < e) e = ep; }
             if (e < best_err) { best_err = e; best = j; bdx = dx; bdy = dy; }
         }
-        if (best < 0) continue;
+        if (best < 0) { if (pass == 0) unmatched++; continue; }
+        done[i] = 1;
         claimed[best] = 1;
         const hfps_unit *p = &prev[best];
         u->dx = bdx; u->dy = bdy; u->has_d = 1;
@@ -60,6 +72,11 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
         if (lane_on && absf(bdx) <= 0.6f && absf(bdy - mo->vy) <= LANE_TOL && absf(bdy - mo->vy) < absf(bdy)) {
             u->sy = mo->vy; u->lane = 1; moved++;
             continue;
+        }
+        if (!off && lane_on && absf(bdx) <= 0.6f && bdy > 1.5f * mo->vy) {
+            /* the guest skipped frames (loaded machine): the note moved by 2 to 4 vblanks since the journal before; it still moves vy per vblank */
+            const float k = floorf(bdy / mo->vy + 0.5f);
+            if (k >= 2.f && k <= 4.f && absf(bdy - k * mo->vy) <= LANE_TOL) { u->sy = mo->vy; u->lane = 1; moved++; continue; }
         }
         if (generic && p->has_d) {
             const float ex = absf(bdx - p->dx), ey = absf(bdy - p->dy);

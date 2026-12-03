@@ -115,12 +115,20 @@ static int modes_has(const int32_t *m, uint32_t n, int v) { for (uint32_t i = 0;
 
 static uint64_t dp_us(void);
 
-/* Diagnostic: EMOTIONALSENSE_PHASE_LOG=<file>. "P <id> <acquire us> <journal vblank> <phase> <journal publish us>" per present (phase -1 for a
+/* Diagnostic: EMOTIONALSENSE_PHASE_LOG=<file>. "P <id> <acquire us> <journal vblank> <phase> <journal publish us> <why raw, or -> <guest vblank shown>" per present (phase -1 for a
  * raw frame), "S <id> <us>" when present_wait says the screen showed it (needs EMOTIONALSENSE_PRESENT_WAIT=1). scripts/measure_phase.py. */
 static FILE *g_phl;
 static uint64_t g_phl_acq, g_phl_tp, g_phl_jvb;
 static float g_phl_phi = -1.f;
 static int g_phl_grid;
+/* Round 42e2: the last extrapolated image stays in g_xf_color. When a guest frame arrives whose journal has no movers (a frame between two
+ * note rows, a sprite set the planner could not match: ready is 0), the present is not the raw frame, which is 1.5-2 frames behind the
+ * extrapolated ones around it, but that last image again: the lane holds for a refresh or two and never steps back. */
+static uint64_t g_xf_jvb, g_xf_at; static double g_xf_T; static uint32_t g_xf_scene; static int g_xf_valid, g_xf_holds; static float g_xf_phi;
+static int g_xf_off = -1;      /* EMOTIONALSENSE_HFPS_HOLD=0: the 42e behaviour, for comparison */
+#define XF_HOLD_VB 3      /* at most this many guest vblanks after the journal it came from */
+#define XF_HOLD_MAX 4     /* and at most this many presents in a row */
+static const char *g_phl_why = "";      /* why a present was raw (phase -1), set by the caller (round 42e2) */
 static double g_phs_T; static uint64_t g_phs_at; static int g_phs_ok;     /* the slew-limited lane place (see the extra branch) */
 
 /* Diagnostic: waits for each present id in turn and records the time between two screen presentations (perf-shown). */
@@ -631,7 +639,7 @@ static int dp_swapchain(void) {
     }
     { const char *e = getenv("EMOTIONALSENSE_HFPS_PHASE"); g_hfps_phase_acq = e && !strcmp(e, "acquire"); }
     { const char *e = getenv("EMOTIONALSENSE_HFPS_TEST_JITTER_US"); g_test_jitter_us = e ? (unsigned)atoi(e) : 0; }
-    if (!g_phl && getenv("EMOTIONALSENSE_PHASE_LOG")) g_phl = fopen(getenv("EMOTIONALSENSE_PHASE_LOG"), "w");
+    if (!g_phl && getenv("EMOTIONALSENSE_PHASE_LOG")) { g_phl = fopen(getenv("EMOTIONALSENSE_PHASE_LOG"), "w"); if (g_phl) setvbuf(g_phl, NULL, _IOLBF, 0); }
     g_dp_fmt = fm[pick].format;
     g_dp_ext = ext;
     g_dp_mode = mode;
@@ -1018,6 +1026,13 @@ static int dp_present_locked(int refit, float phi) {
     if (!g_dp_sc || refit || g_dp_need_new) {
         if (dp_swapchain() != 0) return -1;
     }
+    /* a raw present while the lane was just moving: hold the last extrapolated image (see g_xf_valid) */
+    int hold = 0;
+    if (g_xf_off < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_HOLD"); g_xf_off = e && *e == '0'; }
+    if (!g_xf_off && !extra && !refit && g_xf_valid && g_xj_on && __atomic_load_n(&g_xj_wanted, __ATOMIC_RELAXED) && !psp_window_overlay_needs_frame() &&
+        !__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) && fvb >= g_xf_jvb && fvb - g_xf_jvb <= XF_HOLD_VB && g_xf_holds < XF_HOLD_MAX &&
+        g_xf_scene == psp_scene_now())
+        hold = 1;
     const uint64_t t0 = dp_us();
     uint64_t t_present_done = 0;
     uint64_t waited = 0;
@@ -1157,7 +1172,8 @@ static int dp_present_locked(int refit, float phi) {
          * jump forward of more than 3 vblanks (a stall, a scene) starts over; going back never does. */
         if (!g_hfps_phase_acq && tp && shown_at > g_phs_at) {
             const double dt = (double)(shown_at - g_phs_at) / 16683.0, ideal = (double)jvb_shown + (double)phi;
-            const double hi = g_phs_T + 1.5 * dt;
+            /* 1.5 times one present's step at most (a hold or a late present is caught up over a few presents, not in one jump) */
+            const double hi = g_phs_T + 1.5 * (g_xf_off ? dt : dt < 60.0 / (g_xj_hz > 0 ? g_xj_hz : 60) ? dt : 60.0 / (g_xj_hz > 0 ? g_xj_hz : 60));
             if (g_phs_ok && ideal - hi < 3.0) {       /* it never starts over backwards: the journal's vblank only grows */
                 const double lo = g_phs_T + 0.5 * (dt < 2.0 ? dt : 2.0);
                 g_phs_T = ideal < lo ? lo : ideal > hi ? hi : ideal;
@@ -1173,6 +1189,8 @@ static int dp_present_locked(int refit, float phi) {
         tfx = phi - (float)(lag_us ? lag_us : 1000000u / (uint64_t)(g_xj_hz > 0 ? g_xj_hz : 60)) / 16683.0f;
         tfx = tfx < 0.f ? 0.f : tfx > 1.f ? 1.f : tfx;
         g_phl_phi = phi; g_phl_tp = tp; g_phl_jvb = jvb_shown;
+    } else if (hold) {
+        g_phl_phi = g_xf_phi; g_phl_jvb = g_xf_jvb; g_phl_why = "hold";
     }
 
     /* Where the picture goes: the frame's aspect, whole multiples when the window is one. */
@@ -1241,9 +1259,19 @@ static int dp_present_locked(int refit, float phi) {
     int xj_locked = 0, did_extra = 0;
     if (extra) {
         VkImage x = dp_record_extra(cb, f, phi, tfx);
-        if (x) { cur = x; xj_locked = 1; did_extra = 1; }
+        if (x) {
+            cur = x; xj_locked = 1; did_extra = 1;
+            g_xf_valid = 1; g_xf_holds = 0; g_xf_jvb = jvb_shown; g_xf_phi = phi; g_xf_scene = psp_scene_now(); g_xf_T = g_phs_T; g_xf_at = g_phs_at;
+        }
+        else if (!g_xf_off && g_xf_valid && fvb >= g_xf_jvb && fvb - g_xf_jvb <= XF_HOLD_VB && g_xf_scene == psp_scene_now()) {
+            /* the guest published a frame without movers between the phase and the record: hold, do not show the raw frame */
+            cur = g_xf_color; g_xf_holds++; hold = 1;
+            g_phs_T = g_xf_T; g_phs_at = g_xf_at;      /* the lane did not move: the next present catches up from where it was shown */
+            g_phl_phi = g_xf_phi; g_phl_jvb = g_xf_jvb; g_phl_why = "hold";
+        }
         else if (pts) { /* nothing recorded: the stamps below still read as zero-length */ }
     }
+    else if (hold) { cur = g_xf_color; g_xf_holds++; }
     if (pts) ts_write(cb, g_dp_ts[f], 3, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     g_dp_xt_used[f] = pts && did_extra;
     int cw = fw, ch = fh;
@@ -1369,8 +1397,8 @@ static int dp_present_locked(int refit, float phi) {
     pthread_mutex_unlock(&g_q_lock);
     g_dp_frame++;
     if (g_phl && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
-        fprintf(g_phl, "P %llu %llu %llu %.4f %llu\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
-                (unsigned long long)g_phl_jvb, (double)g_phl_phi, (unsigned long long)g_phl_tp);
+        fprintf(g_phl, "P %llu %llu %llu %.4f %llu %s %llu\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
+                (unsigned long long)g_phl_jvb, (double)g_phl_phi, (unsigned long long)g_phl_tp, hold ? "hold" : extra && !did_extra ? "no-journal" : *g_phl_why ? g_phl_why : "-", (unsigned long long)fvb);
     g_presented_vb = fvb;
     if (ov_on && ov_fresh) {
         if (g_ov_upl_n > 0) {
@@ -1435,6 +1463,8 @@ int psp_render_direct_present(int refit) {
     refit &= 1;
     pthread_mutex_lock(&g_dp_lock);
     const int as_extra = fresh && g_xj_on && __atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) && !psp_window_overlay_needs_frame();
+    g_phl_why = as_extra ? "" : (refit & 1) ? "refit" : !fresh ? "repeat" : !g_xj_on ? "xj-off" :
+                !__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) ? "not-ready" : "overlay";
     int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(refit, as_extra ? 0.f : -1.f) : -1;
     pthread_mutex_unlock(&g_dp_lock);
     return rc;
@@ -1444,6 +1474,7 @@ int psp_render_direct_present_extra(uint64_t t_pub_us) {
     if (!__atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) || !g_xj_on) return -1;
     __atomic_store_n(&g_xj_tpub_us, t_pub_us, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_dp_lock);
+    g_phl_why = "";
     int rc = __atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE) ? dp_present_locked(0, 0.f) : -1;
     pthread_mutex_unlock(&g_dp_lock);
     return rc;

@@ -72,6 +72,16 @@ int main(void) {
         REQUIRE(hfps_plan(c2, 1, p2, 1, &lane, 0) == 1 && c2[0].grow == 3 && fabsf(c2[0].capy - 207.f) < 1e-4f);
         REQUIRE(fabsf(hfps_vtx_dy(&c2[0], 1.f, 105.f, 3.587f) - 3.587f) < 1e-4f && fabsf(hfps_vtx_dy(&c2[0], 1.f, 205.f, 3.587f) - 2.f) < 1e-4f);
     }
+    /* round 0.3.1-b: the bar line is alone of its texture on the lane: a frame later (or ten) a new one entering at the top, even still clipped
+     * (y1 < 0), moves with the lane at once; another width or height with the same texture (a HUD piece) does not */
+    {
+        hfps_unit bp[1] = { mk(61, 176, 55.f, 128, 1) }, bc[1] = { mk(61, 176, 59.7f, 128, 1) };
+        bp[0].skey = bc[0].skey = 77;
+        REQUIRE(hfps_plan(bc, 1, bp, 1, &lane, 0) == 1 && bc[0].lane);
+        hfps_unit np[1] = { mk(62, 100, 100.f, 10, 10) }, nc[3] = { mk(61, 176, -0.75f, 128, 1), mk(63, 170, 2.f, 128, 1), mk(61, 176, 3.f, 128, 4) };
+        np[0].skey = nc[0].skey = nc[1].skey = nc[2].skey = 77;
+        REQUIRE(hfps_plan(nc, 3, np, 1, &lane, 0) == 1 && nc[0].lane && fabsf(nc[0].sy - 3.587f) < 1e-4f && !nc[1].lane && !nc[2].lane);
+    }
     /* without motion and without generic nothing moves */
     REQUIRE(hfps_plan(cur, 4, prev, 3, &none, 0) == 0);
     /* a menu slide: a step repeated in two frames in a row is kept, a first step is not */

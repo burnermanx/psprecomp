@@ -12,6 +12,7 @@
 #define MAX_CHAIN  64
 #define MAX_UNITS  16384
 #define GATE_ERR   16.0f      /* the first sweep of the matcher takes only candidates this near the unit's expected place */
+#define SIG_TTL    600        /* plan calls (about 10 s of guest vblanks) a lane signature is remembered */
 #define NEWBORN_Y  12.0f      /* a unit first seen with its top above this (just entered the lane) and the lane's texture moves with it */
 
 uint64_t hfps_key(uint64_t state, uint32_t nverts, float w, float h, float u0, float v0) {
@@ -148,21 +149,41 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
     /* The first frame a piece of a note is on screen has no frame before to match: it sat still while the notes beside it moved (a long
      * note's cap or body entering at the top, measured 4.7 px behind at the end of the frame). One that enters at the top, with the texture
      * and state of a unit that moved with the lane in this same frame, is a lane unit too. */
-    if (!off && !grow_off && lane_on && moved > 0) {
-        uint64_t seen[32];
-        int ns = 0;
-        for (int i = 0; i < ncur && ns < 32; i++) {
-            if (!cur[i].lane || !cur[i].skey) continue;
-            int k = 0;
-            while (k < ns && seen[k] != cur[i].skey) k++;
-            if (k == ns) seen[ns++] = cur[i].skey;
-        }
+    /* Round 0.3.1-b: the bar line (white, 128 x 1 px across the lane) is alone of its texture on the lane, so nothing moved with it in the frame it
+     * appears (the rule needs a lane unit of the same texture in this frame), and it sat still one vblank, 4.7 px, then "jumped" (measured: every bar
+     * line, first frame lane 0, next frame 4.75 px down). The signatures (texture and state, columns, height) of the short lane units are remembered
+     * for a while: a new unit with one of them at the top of the screen (even just above it, still clipped) moves with the lane at once. A pop-up of
+     * the HUD has other columns or another height. */
+    static struct { uint64_t skey; float x0, x1, h; unsigned age; } sig[32];
+    static unsigned tick;
+    static uint8_t nb[MAX_UNITS];       /* became lane units just now (not evidence for the others) */
+    static int v31b_off = -1;  /* EMOTIONALSENSE_HFPS_V031B=0: without the remembered signatures, for comparison */
+    if (v31b_off < 0) { const char *e = getenv("EMOTIONALSENSE_HFPS_V031B"); v31b_off = e && *e == '0'; }
+    tick++;
+    if (!off && !grow_off && lane_on) {
+        const int rem = !v31_off && !v31b_off;
+        memset(nb, 0, (size_t)ncur);
         for (int i = 0; i < ncur; i++) {
             hfps_unit *u = &cur[i];
-            if (done[i] || !u->skey || u->y0 > NEWBORN_Y || u->y1 < 0.f) continue;
-            int k = 0;
-            while (k < ns && seen[k] != u->skey) k++;
-            if (k < ns) { u->sy = mo->vy; u->lane = 1; moved++; }
+            if (done[i] || !u->skey || u->y0 > NEWBORN_Y) continue;
+            int hit = 0;
+            if (moved > 0 && u->y1 >= 0.f)
+                for (int j = 0; j < ncur && !hit; j++) hit = cur[j].lane && !nb[j] && cur[j].skey == u->skey;
+            for (int k = 0; rem && !hit && k < 32; k++)
+                hit = sig[k].skey == u->skey && tick - sig[k].age < SIG_TTL && u->y0 > -NEWBORN_Y && absf(sig[k].x0 - u->x0) <= 1.f
+                      && absf(sig[k].x1 - u->x1) <= 1.f && absf(sig[k].h - (u->y1 - u->y0)) <= 1.f;
+            if (hit) { u->sy = mo->vy; u->lane = 1; nb[i] = 1; moved++; }
+        }
+        for (int i = 0; rem && i < ncur; i++) {
+            const hfps_unit *u = &cur[i];
+            if (!u->lane || !u->skey || u->grow || u->y1 - u->y0 >= 16.f) continue;   /* the bodies vary in height: they would fill the table */
+            int k = 0, old = 0;
+            for (; k < 32; k++) {
+                if (sig[k].skey == u->skey && absf(sig[k].x0 - u->x0) <= 1.f && absf(sig[k].x1 - u->x1) <= 1.f && absf(sig[k].h - (u->y1 - u->y0)) <= 1.f) break;
+                if (sig[k].age < sig[old].age) old = k;
+            }
+            if (k == 32) k = old;
+            sig[k].skey = u->skey; sig[k].x0 = u->x0; sig[k].x1 = u->x1; sig[k].h = u->y1 - u->y0; sig[k].age = tick;
         }
     }
     return moved;

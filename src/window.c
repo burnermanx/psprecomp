@@ -277,6 +277,10 @@ void psp_window_direct_state(int state) { (void)state; }
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <stdatomic.h>
+#include "vrr_probe.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -509,32 +513,104 @@ static const char *gamescope_how(void) {
     return NULL;
 }
 
-static int vrr_detect(const char **why) {
-    if (gamescope_how()) { *why = "gamescope does not say"; return -1; }
 #if defined(__linux__) && !defined(__ANDROID__)
-    FILE *f = popen("timeout 2 gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig "
-                    "--method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null", "r");
-    if (f) {
-        static char buf[262144];
-        size_t n = fread(buf, 1, sizeof buf - 1, f);
-        pclose(f);
-        buf[n] = 0;
-        if (n > 0) {
-            int cur = 0;
-            for (const char *p = buf; (p = strstr(p, "'is-current': <true>")); p++) {
-                const char *b = p, *e = strchr(p, '}');
-                while (b > buf && *b != '{') b--;       /* the dict of this mode's properties */
-                if (e) for (const char *q = b; q < e; q++) if (!strncmp(q, "'variable'", 10)) cur = 1;
-            }
-            return cur;
-        }
+/* Output of a command (stdout only, at most `secs` seconds); empty when the tool does not exist or says nothing. */
+static char g_probe_buf[262144];
+static size_t probe_run(const char *cmd, int secs) {
+    char c[512];
+    snprintf(c, sizeof c, "timeout %d %s 2>/dev/null", secs, cmd);
+    FILE *f = popen(c, "r");
+    if (!f) return 0;
+    size_t n = fread(g_probe_buf, 1, sizeof g_probe_buf - 1, f);
+    pclose(f);
+    g_probe_buf[n] = 0;
+    return n;
+}
+
+/* One property of the root window of the X display, read with the libX11 SDL already loads (dlopen, no xprop). -1 absent. */
+static long probe_x_prop(void *x11, void *dpy, const char *name) {
+    typedef unsigned long (*atom_fn)(void *, const char *, int);
+    typedef unsigned long (*root_fn)(void *);
+    typedef int (*get_fn)(void *, unsigned long, unsigned long, long, long, int, unsigned long, unsigned long *, int *, unsigned long *, unsigned long *, unsigned char **);
+    typedef int (*free_fn)(void *);
+    atom_fn ia = (atom_fn)dlsym(x11, "XInternAtom");
+    root_fn rw = (root_fn)dlsym(x11, "XDefaultRootWindow");
+    get_fn gp = (get_fn)dlsym(x11, "XGetWindowProperty");
+    free_fn xf = (free_fn)dlsym(x11, "XFree");
+    if (!ia || !rw || !gp || !xf) return -1;
+    unsigned long type, n, after; int fmt; unsigned char *data = NULL;
+    long v = -1;
+    if (gp(dpy, rw(dpy), ia(dpy, name, 1), 0, 1, 0, 0 /* AnyPropertyType */, &type, &fmt, &n, &after, &data) == 0 && data) {
+        if (n >= 1 && fmt == 32) v = (long)*(unsigned long *)data;   /* format 32 comes back as C longs */
+        xf(data);
     }
-    *why = "no answer from the GNOME display service (not GNOME, or no gdbus)";
+    return v;
+}
+
+static int probe_gamescope(char *raw, size_t rawsz, const char **why) {
+    const char *dn = getenv("DISPLAY");
+    if (!dn || !*dn) { *why = "gamescope, but no X display to read its VRR properties from"; return -1; }
+    void *x11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    typedef void *(*open_fn)(const char *);
+    typedef int (*close_fn)(void *);
+    open_fn xo = x11 ? (open_fn)dlsym(x11, "XOpenDisplay") : NULL;
+    close_fn xc = x11 ? (close_fn)dlsym(x11, "XCloseDisplay") : NULL;
+    void *dpy = xo ? xo(dn) : NULL;
+    if (!dpy) { *why = "gamescope, but libX11 or the X display is not usable"; return -1; }
+    const long en = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_ENABLED"), cap = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_CAPABLE"),
+               fb = probe_x_prop(x11, dpy, "GAMESCOPE_VRR_FEEDBACK");
+    if (xc) xc(dpy);
+    snprintf(raw, rawsz, "GAMESCOPE_VRR_ENABLED=%ld GAMESCOPE_VRR_CAPABLE=%ld GAMESCOPE_VRR_FEEDBACK=%ld (-1 absent)", en, cap, fb);
+    const int r = vrr_gamescope(en, cap);
+    if (r < 0) *why = "gamescope, but the X display has no GAMESCOPE_VRR_ENABLED (not gamescope's X server)";
+    return r;
+}
+
+static int env_has(const char *name, const char *sub) { const char *v = getenv(name); return v && strcasestr(v, sub); }
+
+/* Source order follows the environment; each source is one tool or one property read (<= 2 s), run once. */
+static int vrr_detect(const char **why, const char **src, char *raw, size_t rawsz) {
+    int r = -1, tried = 0;
+    raw[0] = 0;
+    if (gamescope_how()) {
+        *src = "gamescope X properties";
+        r = probe_gamescope(raw, rawsz, why);
+        return r;
+    }
+    struct { const char *src, *cmd; int (*parse)(const char *); const char *tool; int match; } t[5] = {
+        { "GNOME mutter DisplayConfig", "gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig "
+          "--method org.gnome.Mutter.DisplayConfig.GetCurrentState", vrr_parse_mutter, "gdbus", env_has("XDG_CURRENT_DESKTOP", "GNOME") },
+        { "KDE kscreen-doctor -j", "kscreen-doctor -j", vrr_parse_kscreen, "kscreen-doctor", env_has("XDG_CURRENT_DESKTOP", "KDE") },
+        { "sway get_outputs", "swaymsg -t get_outputs -r", vrr_parse_sway, "swaymsg", getenv("SWAYSOCK") != NULL },
+        { "Hyprland monitors", "hyprctl monitors -j", vrr_parse_hypr, "hyprctl", getenv("HYPRLAND_INSTANCE_SIGNATURE") != NULL },
+        { "COSMIC cosmic-randr list", "cosmic-randr list", vrr_parse_cosmic, "cosmic-randr", env_has("XDG_CURRENT_DESKTOP", "COSMIC") },
+    };
+    for (int i = 0; i < 5; i++) {
+        if (!t[i].match) continue;
+        *src = t[i].src;
+        tried = 1;
+        snprintf(raw, rawsz, "%s not run or silent", t[i].tool);
+        if (!probe_run(t[i].cmd, 2)) { *why = "the desktop's tool gave no answer (missing, or the service is not there)"; continue; }
+        r = t[i].parse(g_probe_buf);
+        snprintf(raw, rawsz, "%s parsed %d", t[i].tool, r);
+        if (r >= 0) return r;
+        *why = "the desktop's tool answered but has no VRR field (older version?)";
+    }
+    if (!tried) {
+        *src = "none";
+        *why = getenv("WAYLAND_DISPLAY") ? "no known source for this compositor (only GNOME, KDE, sway, Hyprland, COSMIC and gamescope say)"
+               : "X11 only says the monitor is capable (vrr_capable), not that it is on";
+    }
+    return r;
+}
 #else
+static int vrr_detect(const char **why, const char **src, char *raw, size_t rawsz) {
+    (void)raw; (void)rawsz;
+    *src = "none";
     *why = "no way to tell on this platform";
-#endif
     return -1;
 }
+#endif
 
 /* Resolves --vrr once; the lines for renderer.log are kept and written by psp_window_report_modes (the host clears the report
  * after the window starts, so a line written here would be lost). */
@@ -543,8 +619,9 @@ static char g_hfps_why[256];
 int psp_window_vrr(void) {
     static int res = -1;
     if (res >= 0) return res;
-    const char *why = "";
-    const int d = psp_render_vrr == 2 ? vrr_detect(&why) : psp_render_vrr;
+    const char *why = "", *src = "";
+    char raw[200] = "";
+    const int d = psp_render_vrr == 2 ? vrr_detect(&why, &src, raw, sizeof raw) : psp_render_vrr;
     res = d == 1;
     const char *l;
     char tmp[160];
@@ -553,7 +630,8 @@ int psp_window_vrr(void) {
     else if (d == 1) l = "vrr: on (auto: the screen is in variable refresh mode)\n";
     else if (d == 0) l = "vrr: off (auto: the screen is in fixed refresh mode)\n";
     else { snprintf(tmp, sizeof tmp, "vrr: off (auto: cannot tell, %s; --vrr on says it is)\n", why); l = tmp; }
-    snprintf(g_vrr_lines, sizeof g_vrr_lines, "%s%s", l, res ? "vrr: each guest frame is shown when it is ready and not repeated (high fps on: extras at the screen's maximum rate)\n" : "");
+    snprintf(g_vrr_lines, sizeof g_vrr_lines, "%s%s%s%s%s%s", l, psp_render_vrr == 2 ? "vrr source: " : "", src, raw[0] ? ", raw: " : "", raw, psp_render_vrr == 2 ? "\n" : "");
+    snprintf(g_vrr_lines + strlen(g_vrr_lines), sizeof g_vrr_lines - strlen(g_vrr_lines), "%s", res ? "vrr: each guest frame is shown when it is ready and not repeated (high fps on: extras at the screen's maximum rate)\n" : "");
     return res;
 }
 

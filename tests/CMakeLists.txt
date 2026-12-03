@@ -75,3 +75,6 @@ add_test(NAME tex_upscale COMMAND test_tex_upscale)
 add_executable(test_tex_compress test_tex_compress.c)
 target_link_libraries(test_tex_compress PRIVATE psprecomp m)
 add_test(NAME tex_compress COMMAND test_tex_compress)
+
+add_executable(test_vrr_probe test_vrr_probe.c)
+add_test(NAME vrr_probe COMMAND test_vrr_probe)

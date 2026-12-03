@@ -586,7 +586,7 @@ static int probe_gamescope(char *raw, size_t rawsz, const char **why) {
     return r;
 }
 
-static int env_has(const char *name, const char *sub) { const char *v = getenv(name); return v && strcasestr(v, sub); }
+static int env_has(const char *name, const char *sub) { const char *v = getenv(name); return v && vrr_find_ci(v, sub); }
 
 /* Source order follows the environment; each source is one tool or one property read (<= 2 s), run once. */
 static int vrr_detect(const char **why, const char **src, char *raw, size_t rawsz) {

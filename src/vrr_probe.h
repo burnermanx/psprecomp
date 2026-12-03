@@ -61,10 +61,17 @@ static inline int vrr_parse_hypr(const char *buf) {
     return res;
 }
 
+/* strcasestr is a GNU extension the Windows kit (llvm-mingw) lacks: the same with strncasecmp. */
+static inline const char *vrr_find_ci(const char *h, const char *n) {
+    const size_t k = strlen(n);
+    for (; *h; h++) if (!strncasecmp(h, n, k)) return h;
+    return NULL;
+}
+
 /* cosmic-randr list: a line "Adaptive sync: <value>" per output; the exact wording is not confirmed, so false/disabled/off mean off and any other value on. */
 static inline int vrr_parse_cosmic(const char *buf) {
     int res = -1;
-    for (const char *p = buf; (p = strcasestr(p, "adaptive sync")); p++) {
+    for (const char *p = buf; (p = vrr_find_ci(p, "adaptive sync")); p++) {
         p += 13;
         while (*p == ' ' || *p == ':' || *p == '\t') p++;
         if (!*p || *p == '\n') continue;

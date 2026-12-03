@@ -1115,7 +1115,11 @@ static int dp_present_locked(int refit, float phi) {
 
     uint32_t idx = 0;
     int r = VK_SUCCESS;
-    if (g_test_jitter_us) usleep((useconds_t)((unsigned)rand() % g_test_jitter_us));
+    if (g_test_jitter_us) {   /* nanosleep, not usleep: the Windows kit (llvm-mingw) has no usleep */
+        const unsigned us = (unsigned)rand() % g_test_jitter_us;
+        struct timespec ts = { (time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L };
+        nanosleep(&ts, NULL);
+    }
     for (int tries = 0; tries < 2; tries++) {
         w0 = dp_us();
         r = vkAcquireNextImageKHR(g_dev, g_dp_sc, 1000000000ull, g_dp_acq[f], VK_NULL_HANDLE, &idx);

@@ -14,7 +14,9 @@
 #include "crypto/sha1.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -968,6 +970,30 @@ static void test_ctrl_triggers(void) {
     psp_ctrl_set(0, 128, 128);
 }
 
+/* disc_lba.txt: the launcher writes the player's own disc's LBAs; without the file the built-in ones stay. */
+static void test_disc_lba_file(void) {
+    const char *data = "disc0:/PSP_GAME/INSDIR/DATA.TPA", *sv = "disc0:/PSP_GAME/USRDIR/STREAMV.TPA";
+    char dir[] = "/tmp/psp_lba_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "mkdtemp");
+    psp_io_set_root(dir);
+    CHECK(psp_io_disc_lba(data) == 54496 && psp_io_disc_lba(sv) == 469104, "built-in LBAs without a file");
+    CHECK(psp_io_disc_lba("disc0:/nope") == 0, "unknown container");
+    char f[256];
+    snprintf(f, sizeof f, "%s/disc_lba.txt", dir);
+    FILE *fp = fopen(f, "w");
+    CHECK(fp != NULL, "write disc_lba.txt");
+    if (fp) {
+        fputs("# comment\ndisc0:/PSP_GAME/USRDIR/STREAMV.TPA 465792\nnot a line\ndisc0:/other 7\n", fp);
+        fclose(fp);
+        psp_io_set_root(dir);
+        CHECK(psp_io_disc_lba(sv) == 465792, "STREAMV from the file, got %llu", (unsigned long long)psp_io_disc_lba(sv));
+        CHECK(psp_io_disc_lba(data) == 54496, "the other containers keep their value");
+        unlink(f);
+    }
+    rmdir(dir);
+    psp_io_set_root(".");
+}
+
 int main(void) {
     CHECK(psp_mem_init() == 0, "memory init");
     psp_cpu_reset();
@@ -977,6 +1003,7 @@ int main(void) {
     printf("registered %d firmware functions\n", psp_hle_count());
 
     test_sha1_vectors();
+test_disc_lba_file();
     test_ctrl_face_swap();
     test_ctrl_triggers();
     test_nids_match_names();

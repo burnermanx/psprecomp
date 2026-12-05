@@ -82,10 +82,13 @@ static uint64_t g_bytes_read;
 
 /* Raw UMD sectors. The game's disc check Getstats a container, seeks the raw
  * device to the file's start LBA, reads one sector and checksums it, so
- * serving sectors out of the extracted file is enough. LBAs are this disc's.
+ * serving sectors out of the extracted file is enough. The LBAs below are the
+ * KR 1.00 disc's; another edition's are in <root>/disc_lba.txt (one "guest path
+ * LBA" per line, written by the launcher from the player's own disc) and replace
+ * these when psp_io_set_root reads it.
  * shortcut: only these containers are mapped; add entries if another file is
  * ever read raw. */
-static const struct { const char *guest; uint64_t lba; } g_disc_lba[] = {
+static struct { const char *guest; uint64_t lba; } g_disc_lba[] = {
     { "disc0:/PSP_GAME/INSDIR/DATA.TPA",    54496 },
     { "disc0:/PSP_GAME/INSDIR/STREAMI.TPA", 155184 },
     { "disc0:/PSP_GAME/INSDIR/STREAMS.TPA", 189024 },
@@ -108,8 +111,35 @@ void psp_io_set_overlay(const char *guest_path, const char *host_path) {
     snprintf(g_overlay_host, sizeof g_overlay_host, "%s", host_path);
 }
 
+/* <root>/disc_lba.txt: "disc0:/PSP_GAME/INSDIR/DATA.TPA 54496" per line; '#' starts a comment; a path that is not one of
+ * the containers above, or a line that does not parse, is ignored. No file: the built-in (KR 1.00) values stay. */
+static void load_disc_lba(const char *root) {
+    char path[600];
+    snprintf(path, sizeof path, "%s/disc_lba.txt", root);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[400];
+    while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        char guest[300];
+        unsigned long long lba;
+        if (sscanf(line, "%299s %llu", guest, &lba) != 2) continue;
+        for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
+            if (!strcmp(guest, g_disc_lba[i].guest)) g_disc_lba[i].lba = lba;
+    }
+    fclose(f);
+}
+
+uint64_t psp_io_disc_lba(const char *guest) {
+    for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
+        if (!strcmp(guest, g_disc_lba[i].guest)) return g_disc_lba[i].lba;
+    return 0;
+}
+
 void psp_io_set_root(const char *root) {
     snprintf(g_root, sizeof g_root, "%s", root ? root : ".");
+    load_disc_lba(g_root);
 }
 
 static void escape_name(const char *in, char *out, size_t cap);

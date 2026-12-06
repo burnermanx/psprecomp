@@ -189,6 +189,8 @@ void psp_io_init(void);
 void psp_io_register(void);
 void psp_io_reset(void);
 void psp_io_set_root(const char *root);
+/* disc0: reads <disc_root>/disc (and its disc_lba.txt) instead of <root>/disc; NULL goes back to <root>. */
+void psp_io_set_disc_root(const char *disc_root);
 /* The start LBA the raw-sector emulation uses for a disc container (0 = unknown); see disc_lba.txt in iofilemgr.c. */
 uint64_t psp_io_disc_lba(const char *guest);
 

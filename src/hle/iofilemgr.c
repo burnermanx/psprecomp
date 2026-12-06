@@ -78,6 +78,7 @@ static pthread_mutex_t g_io_m = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_async_res[MAX_FILES];
 static io_dir  g_dir[MAX_DIRS];
 static char    g_root[512];
+static char    g_disc_root[512];   /* where disc0: lives when it is not <root>/disc (an update edition points at its disc's edition folder) */
 static uint64_t g_bytes_read;
 
 /* Raw UMD sectors. The game's disc check Getstats a container, seeks the raw
@@ -139,7 +140,15 @@ uint64_t psp_io_disc_lba(const char *guest) {
 
 void psp_io_set_root(const char *root) {
     snprintf(g_root, sizeof g_root, "%s", root ? root : ".");
+    g_disc_root[0] = '\0';
     load_disc_lba(g_root);
+}
+
+/* disc0: (and umd0:) read <disc_root>/disc instead of <root>/disc, and <disc_root>/disc_lba.txt replaces the root's LBAs: the disc
+ * is the player's own, kept once, and an update's folder holds only its own files. NULL or "" goes back to <root>. */
+void psp_io_set_disc_root(const char *disc_root) {
+    snprintf(g_disc_root, sizeof g_disc_root, "%s", disc_root ? disc_root : "");
+    if (g_disc_root[0]) load_disc_lba(g_disc_root);
 }
 
 static void escape_name(const char *in, char *out, size_t cap);
@@ -228,7 +237,7 @@ static void map_path(const char *guest, char *out, size_t cap) {
     while (*p == '/' || *p == '\\') p++;
     char esc[1024];
     escape_name(p, esc, sizeof esc);
-    snprintf(out, cap, "%s/%s/%s", g_root, sub, esc);
+    snprintf(out, cap, "%s/%s/%s", g_disc_root[0] && !strcmp(sub, "disc") ? g_disc_root : g_root, sub, esc);
 }
 
 static void hle_Open(void) {

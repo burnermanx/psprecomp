@@ -24,6 +24,7 @@
 #ifndef PSPRECOMP_WINDOW_H
 #define PSPRECOMP_WINDOW_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* The window's icon, RGBA8888 (w*h*4 bytes, copied). Call before
@@ -110,6 +111,21 @@ void psp_window_direct_state(int state);
  * buttons: 0 none yet, 1 Xbox, 2 PlayStation, 3 Switch, 4 Steam Deck. XInput (Windows)
  * is always 1. The keyboard never changes it. */
 int psp_window_pad_kind(void);
+
+/* Keyboard map (SDL window only; the others refuse). Actions: up down left right cross circle
+ * square triangle l r start select stick_left stick_right trigger_left trigger_right. One key
+ * per action, named as SDL names it for the player's layout ("z", "Return", "Left"); "none"
+ * (triggers only) = unbound. A key another action holds swaps with it. Escape, F9, F11 and F12
+ * are reserved. Default: arrows, Z X A S, Q W, Return, Backspace, E/R stick, no triggers. */
+int psp_window_set_key(const char *action, const char *key);   /* 0, -1 unknown, -2 reserved */
+void psp_window_keymap_reset(void);
+int psp_window_key_name(const char *action, char *buf, size_t n);
+const char *psp_window_action_name(int i);                       /* 0..15, NULL after */
+int psp_window_set_keymap(const char *spec);   /* "cross=z,circle=x" over the default; returns the refused pairs */
+int psp_window_get_keymap(char *buf, size_t n);   /* only what differs from the default; -1 if buf is small */
+void psp_window_capture(int on);               /* on: the next key goes to psp_window_capture_key, not the game */
+int psp_window_capture_key(char *buf, size_t n);   /* 1 and its name, or 0; Escape comes back as "Escape" (cancel) */
+uint32_t psp_window_keymap_bits(const uint8_t *ks, int alt, int *stick_dir, uint32_t *trig);   /* pure: for tests */
 
 /* Lock-free touch overlay input state (Android). `lx`/`ly` default to 128
  * (center); any non-128 value overrides the analog axis. */

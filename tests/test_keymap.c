@@ -1,0 +1,50 @@
+/* Keyboard map: parse, serialise, swap on conflict, reserved keys, remapped press -> button. */
+#include "psprecomp/window.h"
+#include <SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "keymap: line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+static char out[256];
+static const char *key(const char *a) { psp_window_key_name(a, out, sizeof out); return out; }
+int main(void) {
+    uint8_t ks[SDL_NUM_SCANCODES]; int sd; uint32_t trig;
+    psp_window_keymap_reset();
+    REQUIRE(!strcmp(key("cross"), "z") && !strcmp(key("start"), "Return") && !strcmp(key("trigger_left"), "none"));
+    psp_window_get_keymap(out, sizeof out); REQUIRE(!*out);
+    /* reserved and unknown */
+    REQUIRE(psp_window_set_key("cross", "Escape") == -2 && psp_window_set_key("cross", "F12") == -2);
+    REQUIRE(psp_window_set_key("cross", "F9") == -2 && psp_window_set_key("cross", "F11") == -2);
+    REQUIRE(psp_window_set_key("nope", "z") == -1 && psp_window_set_key("cross", "NoSuchKey") == -1);
+    REQUIRE(psp_window_set_key("cross", "none") == -1);
+    REQUIRE(!strcmp(key("cross"), "z"));
+    /* swap: cross takes x, circle gets z */
+    REQUIRE(psp_window_set_key("cross", "x") == 0);
+    REQUIRE(!strcmp(key("cross"), "x") && !strcmp(key("circle"), "z"));
+    /* a remapped press fires the right button, the old key no longer does */
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_X] = 1;
+    REQUIRE(psp_window_keymap_bits(ks, 0, &sd, &trig) == 0x4000);
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_Z] = 1;
+    REQUIRE(psp_window_keymap_bits(ks, 0, &sd, &trig) == 0x2000);
+    /* triggers and stick */
+    REQUIRE(psp_window_set_key("trigger_right", "k") == 0);
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_K] = 1; trig = 0;
+    psp_window_keymap_bits(ks, 0, &sd, &trig); REQUIRE(trig != 0);
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_R] = 1;
+    psp_window_keymap_bits(ks, 0, &sd, NULL); REQUIRE(sd == 1);
+    /* Alt+Enter is not START */
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_RETURN] = 1;
+    REQUIRE(psp_window_keymap_bits(ks, 0, &sd, &trig) == 0x0008);
+    REQUIRE(psp_window_keymap_bits(ks, 1, &sd, &trig) == 0);
+    /* round trip */
+    char spec[256]; psp_window_get_keymap(spec, sizeof spec);
+    psp_window_keymap_reset();
+    REQUIRE(psp_window_set_keymap(spec) == 0);
+    REQUIRE(!strcmp(key("cross"), "x") && !strcmp(key("circle"), "z") && !strcmp(key("trigger_right"), "k"));
+    char spec2[256]; psp_window_get_keymap(spec2, sizeof spec2); REQUIRE(!strcmp(spec, spec2));
+    REQUIRE(psp_window_set_keymap("cross=Escape,bogus=1,start=Space") == 2);
+    REQUIRE(!strcmp(key("start"), "Space") && !strcmp(key("cross"), "z"));   /* reset first: spec replaces */
+    psp_window_keymap_reset();
+    puts("keymap: ok");
+    return 0;
+}

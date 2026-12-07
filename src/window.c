@@ -249,6 +249,15 @@ int psp_window_start(const char *title, int scale) {
 int psp_window_closed(void) { return g_closed != 0; }
 void psp_window_request_close(void) { InterlockedExchange(&g_closed, 1); }
 int psp_window_take_escape(void) { return 0; }
+int psp_window_set_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
+void psp_window_keymap_reset(void) {}
+int psp_window_key_name(const char *a, char *b, size_t n) { (void)a; if (n) b[0] = 0; return -1; }
+const char *psp_window_action_name(int i) { (void)i; return NULL; }
+int psp_window_set_keymap(const char *s) { (void)s; return 0; }
+int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
+void psp_window_capture(int on) { (void)on; }
+int psp_window_capture_key(char *b, size_t n) { (void)b; (void)n; return 0; }
+uint32_t psp_window_keymap_bits(const uint8_t *k, int a, int *s, uint32_t *t) { (void)k; (void)a; (void)t; if (s) *s = 0; return 0; }
 void psp_window_set_overlay(psp_overlay_fn fn) { (void)fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (void)h; return 0; }
 void psp_window_set_state_file(const char *path) { (void)path; }
@@ -331,29 +340,136 @@ static int host_input_enabled(void) {
     return on;
 }
 
-static uint32_t keyboard(void) {
-    static const struct { SDL_Scancode sc; uint32_t bit; } K[] = {
-        { SDL_SCANCODE_UP, B_UP }, { SDL_SCANCODE_RIGHT, B_RIGHT },
-        { SDL_SCANCODE_DOWN, B_DOWN }, { SDL_SCANCODE_LEFT, B_LEFT },
-        { SDL_SCANCODE_Z, B_CROSS }, { SDL_SCANCODE_X, B_CIRCLE },
-        { SDL_SCANCODE_A, B_SQUARE }, { SDL_SCANCODE_S, B_TRIANGLE },
-        { SDL_SCANCODE_Q, B_L }, { SDL_SCANCODE_W, B_R },
-        { SDL_SCANCODE_RETURN, B_START }, { SDL_SCANCODE_BACKSPACE, B_SELECT },
-    };
-    const Uint8 *ks = SDL_GetKeyboardState(NULL);
+
+/* Configurable keyboard map (round 53). One key per action, stored as a scancode;
+ * names are SDL key names (the layout's character, so "z" is where the player's Z is).
+ * SDL_SCANCODE_UNKNOWN = no key. */
+enum { A_UP, A_DOWN, A_LEFT, A_RIGHT, A_CROSS, A_CIRCLE, A_SQUARE, A_TRIANGLE, A_L, A_R,
+       A_START, A_SELECT, A_STICK_L, A_STICK_R, A_TRIG_L, A_TRIG_R, A_COUNT };
+static const char *const k_act_name[A_COUNT] = {
+    "up", "down", "left", "right", "cross", "circle", "square", "triangle", "l", "r",
+    "start", "select", "stick_left", "stick_right", "trigger_left", "trigger_right" };
+static const uint32_t k_act_bit[A_COUNT] = { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_CROSS, B_CIRCLE,
+    B_SQUARE, B_TRIANGLE, B_L, B_R, B_START, B_SELECT, 0, 0, 0, 0 };
+static const SDL_Scancode k_def[A_COUNT] = {
+    SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+    SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_Q, SDL_SCANCODE_W,
+    SDL_SCANCODE_RETURN, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_E, SDL_SCANCODE_R,
+    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
+static SDL_Scancode g_keys[A_COUNT] = {
+    SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+    SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_Q, SDL_SCANCODE_W,
+    SDL_SCANCODE_RETURN, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_E, SDL_SCANCODE_R,
+    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
+static atomic_int g_capture;        /* 1: the next key press goes to g_cap_sc, not to the game */
+static atomic_int g_cap_sc;
+static int g_cap_held;              /* the key just captured stays out of the game until it is let go */
+
+static int reserved_sc(int sc) {
+    return sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F9 || sc == SDL_SCANCODE_F11 || sc == SDL_SCANCODE_F12;
+}
+static int act_index(const char *a) {
+    for (int i = 0; a && i < A_COUNT; i++) if (strcmp(a, k_act_name[i]) == 0) return i;
+    return -1;
+}
+static void sc_name(int sc, char *buf, size_t n) {
+    if (!n) return;
+    const char *nm = sc ? SDL_GetKeyName(SDL_GetKeyFromScancode((SDL_Scancode)sc)) : "";
+    if (!*nm) nm = "none";
+    snprintf(buf, n, "%s", nm);
+    if (buf[0] && !buf[1] && buf[0] >= 'A' && buf[0] <= 'Z') buf[0] = (char)(buf[0] + 32);
+}
+static int name_sc(const char *name) {
+    if (!name || !*name || strcmp(name, "none") == 0) return 0;
+    SDL_Keycode k = SDL_GetKeyFromName(name);
+    const int sc = k == SDLK_UNKNOWN ? 0 : (int)SDL_GetScancodeFromKey(k);
+    return sc ? sc : -1;                     /* a name that is no key of this layout is refused, never "none" */
+}
+
+int psp_window_set_key(const char *action, const char *key) {
+    const int a = act_index(action), sc = name_sc(key);
+    if (a < 0 || sc < 0 || (key && strchr(key, ','))) return -1;   /* a comma cannot be written in "cross=z,circle=x" */
+    if (reserved_sc(sc)) return -2;
+    if (sc == 0 && a < A_TRIG_L) return -1;                 /* only the triggers may be unbound */
+    for (int i = 0; sc && i < A_COUNT; i++)
+        if (i != a && (int)g_keys[i] == sc) g_keys[i] = g_keys[a];   /* conflict: the two swap */
+    g_keys[a] = (SDL_Scancode)sc;
+    return 0;
+}
+void psp_window_keymap_reset(void) { memcpy(g_keys, k_def, sizeof g_keys); }
+int psp_window_key_name(const char *action, char *buf, size_t n) {
+    const int a = act_index(action);
+    if (a < 0) { if (n) buf[0] = 0; return -1; }
+    sc_name(g_keys[a], buf, n);
+    return 0;
+}
+const char *psp_window_action_name(int i) { return i >= 0 && i < A_COUNT ? k_act_name[i] : NULL; }
+
+/* "cross=z,circle=x": resets to the default first, then applies each pair; returns how many were refused. */
+int psp_window_set_keymap(const char *spec) {
+    int bad = 0;
+    psp_window_keymap_reset();
+    while (spec && *spec) {
+        const char *e = strchr(spec, ','), *q = strchr(spec, '=');
+        size_t len = e ? (size_t)(e - spec) : strlen(spec);
+        if (q && q < spec + len) {
+            char act[32], key[64];
+            snprintf(act, sizeof act, "%.*s", (int)(q - spec < 31 ? q - spec : 31), spec);
+            snprintf(key, sizeof key, "%.*s", (int)(spec + len - q - 1 < 63 ? spec + len - q - 1 : 63), q + 1);
+            if (psp_window_set_key(act, key) != 0) bad++;
+        } else if (len) bad++;
+        spec = e ? e + 1 : spec + len;
+    }
+    return bad;
+}
+/* Only what differs from the default, in the same syntax. */
+int psp_window_get_keymap(char *buf, size_t n) {
+    size_t o = 0;
+    if (n) buf[0] = 0;
+    for (int i = 0; i < A_COUNT; i++) {
+        if (g_keys[i] == k_def[i]) continue;
+        char k[64];
+        sc_name(g_keys[i], k, sizeof k);
+        int w = snprintf(buf + o, n > o ? n - o : 0, "%s%s=%s", o ? "," : "", k_act_name[i], k);
+        if (w < 0 || o + (size_t)w >= n) return -1;
+        o += (size_t)w;
+    }
+    return 0;
+}
+void psp_window_capture(int on) { atomic_store(&g_cap_sc, 0); atomic_store(&g_capture, on != 0); }
+/* The key pressed since psp_window_capture(1): its name, 1; nothing yet, 0. */
+int psp_window_capture_key(char *buf, size_t n) {
+    const int sc = atomic_exchange(&g_cap_sc, 0);
+    if (!sc) return 0;
+    sc_name(sc, buf, n);
+    return 1;
+}
+
+/* The buttons for a keyboard state (one byte per scancode), the stick direction (-1, 0, 1) and the triggers. */
+uint32_t psp_window_keymap_bits(const uint8_t *ks, int alt, int *stick_dir, uint32_t *trig) {
     uint32_t b = 0;
-    for (size_t i = 0; i < sizeof K / sizeof K[0]; i++)
-        if (ks[K[i].sc]) b |= K[i].bit;
+    for (int i = 0; i < A_STICK_L; i++)
+        if (g_keys[i] && ks[g_keys[i]]) b |= k_act_bit[i];
     /* Alt+Enter is the full screen toggle, not START. */
-    if (SDL_GetModState() & KMOD_ALT) b &= ~(uint32_t)B_START;
+    if (alt && (g_keys[A_START] == SDL_SCANCODE_RETURN || g_keys[A_START] == SDL_SCANCODE_KP_ENTER)) b &= ~(uint32_t)B_START;
+    const int l = g_keys[A_STICK_L] && ks[g_keys[A_STICK_L]], r = g_keys[A_STICK_R] && ks[g_keys[A_STICK_R]];
+    if (stick_dir) *stick_dir = l == r ? 0 : (r ? 1 : -1);
+    if (trig) {
+        if (g_keys[A_TRIG_L] && ks[g_keys[A_TRIG_L]]) *trig |= PSP_TRIG_LEFT;
+        if (g_keys[A_TRIG_R] && ks[g_keys[A_TRIG_R]]) *trig |= PSP_TRIG_RIGHT;
+    }
     return b;
 }
 
-/* E / R: the stick pushed left / right (both = centre). */
-static void keyboard_stick(uint8_t *ax) {
+static uint32_t keyboard(int *stick_dir, uint32_t *trig) {
+    if (atomic_load(&g_capture)) { *stick_dir = 0; return 0; }
     const Uint8 *ks = SDL_GetKeyboardState(NULL);
-    const int l = ks[SDL_SCANCODE_E] != 0, r = ks[SDL_SCANCODE_R] != 0;
-    if (l != r) *ax = r ? 255 : 0;
+    uint8_t cp[SDL_NUM_SCANCODES];
+    if (g_cap_held) {
+        if (!ks[g_cap_held]) g_cap_held = 0;
+        else { memcpy(cp, ks, sizeof cp); cp[g_cap_held] = 0; ks = cp; }
+    }
+    return psp_window_keymap_bits(ks, (SDL_GetModState() & KMOD_ALT) != 0, stick_dir, trig);
 }
 
 /* What kind of controller is this, for a host that draws its button names (1 xbox,
@@ -1191,6 +1307,20 @@ static int window_main(void *arg) {
                 if (*list == ',') list++;
             }
         }
+        {   /* EMOTIONALSENSE_TEST_CAPTURE_KEY=<name>: press that key once when the host starts waiting for one (headless proof of the capture path) */
+            static int was; static const char *nm;
+            if (!nm) nm = getenv("EMOTIONALSENSE_TEST_CAPTURE_KEY");
+            const int cap = atomic_load(&g_capture);
+            if (cap && !was && nm && *nm) {
+                SDL_Event k;
+                SDL_zero(k);
+                k.type = SDL_KEYDOWN; k.key.state = SDL_PRESSED;
+                k.key.keysym.sym = SDL_GetKeyFromName(nm);
+                k.key.keysym.scancode = SDL_GetScancodeFromKey(k.key.keysym.sym);
+                SDL_PushEvent(&k);
+            }
+            was = cap;
+        }
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {
@@ -1244,7 +1374,9 @@ static int window_main(void *arg) {
                     }
                 break;
             case SDL_KEYDOWN:
-                if (ev.key.keysym.sym == SDLK_ESCAPE) {
+                if (atomic_load(&g_capture)) {      /* the key goes to the host's dialog, nothing else */
+                    if (!ev.key.repeat && !atomic_load(&g_cap_sc)) { atomic_store(&g_cap_sc, (int)ev.key.keysym.scancode); g_cap_held = (int)ev.key.keysym.scancode; }
+                } else if (ev.key.keysym.sym == SDLK_ESCAPE) {
                     if (!ev.key.repeat) atomic_fetch_add(&g_esc, 1);
                 } else if (ev.key.keysym.sym == SDLK_F11) {
                     toggle_fullscreen(win);
@@ -1278,8 +1410,9 @@ static int window_main(void *arg) {
                 if (b || t) atomic_store(&g_pad_kind, pad_kind(gcs[i]));   /* the last one to press */
             }
             if (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) {
-                bk = keyboard();
-                if (!moved) keyboard_stick(&ax);
+                int sd = 0;
+                bk = keyboard(&sd, &trig);
+                if (!moved && sd) ax = sd > 0 ? 255 : 0;
             }
         }
         uint32_t tb = atomic_load_explicit(&g_touch_buttons, memory_order_relaxed);
@@ -1402,6 +1535,15 @@ int psp_window_start(const char *title, int scale) { (void)title; (void)scale; r
 int psp_window_closed(void) { return 0; }
 void psp_window_request_close(void) {}
 int psp_window_take_escape(void) { return 0; }
+int psp_window_set_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
+void psp_window_keymap_reset(void) {}
+int psp_window_key_name(const char *a, char *b, size_t n) { (void)a; if (n) b[0] = 0; return -1; }
+const char *psp_window_action_name(int i) { (void)i; return NULL; }
+int psp_window_set_keymap(const char *s) { (void)s; return 0; }
+int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
+void psp_window_capture(int on) { (void)on; }
+int psp_window_capture_key(char *b, size_t n) { (void)b; (void)n; return 0; }
+uint32_t psp_window_keymap_bits(const uint8_t *k, int a, int *s, uint32_t *t) { (void)k; (void)a; (void)t; if (s) *s = 0; return 0; }
 void psp_window_set_overlay(psp_overlay_fn fn) { (void)fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (void)h; return 0; }
 

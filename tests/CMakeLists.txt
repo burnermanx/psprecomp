@@ -68,6 +68,12 @@ add_executable(test_window_mode test_window_mode.c)
 target_link_libraries(test_window_mode PRIVATE psprecomp)
 add_test(NAME window_mode COMMAND test_window_mode)
 
+if(PSPRECOMP_SDL2)
+    add_executable(test_keymap test_keymap.c)
+    target_link_libraries(test_keymap PRIVATE psprecomp)
+    add_test(NAME keymap COMMAND test_keymap)
+endif()
+
 add_executable(test_tex_upscale test_tex_upscale.c)
 target_link_libraries(test_tex_upscale PRIVATE psprecomp m)
 add_test(NAME tex_upscale COMMAND test_tex_upscale)

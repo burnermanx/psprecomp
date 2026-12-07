@@ -7,6 +7,9 @@ the time, and none were added afterwards.
 
 ### Unreleased
 
+- **`sceKernelWaitThreadEnd` on a dormant thread returns at once**, as on the PSP: a thread created and never started (exit
+  status `SCE_KERNEL_ERROR_DORMANT`, 0x800201A4) or already ended. It used to wait forever; DJMAX Portable 3 waits that way on a
+  `loadThread` it does not start, which hung about 1 run in 4 of a texture-dump route under load.
 - **Preemption at loop back-edges.** `PSP_LOOP` (every backward branch, now also a backward `j`) tests `psp_preempt_req` and calls
   `psp_preempt_point()`: a waiting thread of strictly better priority asks the baton owner to yield after `EMOTIONALSENSE_PREEMPT_US`
   (default 3000), the owner hands over and takes the CPU back. Off with `EMOTIONALSENSE_PREEMPT=0` and under the virtual clock; not

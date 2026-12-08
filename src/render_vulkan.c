@@ -29,6 +29,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <pthread.h>
 
 #ifdef _WIN32
@@ -1185,7 +1186,16 @@ typedef struct { uint64_t key; int estx; int state; int wanted; } vk_pack_job;  
 
 static vk_pack_entry g_pack[PACK_MAX];
 static vk_pack_job   g_pj[PACK_MAX];
-static int           g_pj_n, g_pj_pending, g_pj_threads;
+/* Files that appear while the game runs (the launcher's upscaler, round 56). g_pj is sorted and read without the lock by
+ * pack_want, so it is never touched after the first scan; the new names go to this second, small list instead. Only the
+ * render thread appends (key and estx first, then g_pa_n with a release store), workers read it under g_pack_m, and
+ * pack_want reads the first g_pa_n entries with an acquire load: no sorting, no moving, no race. */
+#define PACK_ADD_MAX 512
+static vk_pack_job   g_pa[PACK_ADD_MAX];
+static int           g_pa_n;
+static int           g_pack_ready_logged, g_pack_added_total;
+static struct { long long mtime_ns; long long size; } g_pack_mark;
+static int           g_pj_n, g_pj_pending, g_pj_threads, g_pack_want_threads = 3;
 static pthread_mutex_t g_pack_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_pack_cv = PTHREAD_COND_INITIALIZER;
 static int           g_pack_scanned;
@@ -1275,13 +1285,15 @@ static void *pack_worker(void *arg) {
     for (;;) {
         pthread_mutex_lock(&g_pack_m);
         int j = -1;
-        for (int i = 0; i < g_pj_n && j < 0; i++)
-            if (g_pj[i].state == 0 && __atomic_load_n(&g_pj[i].wanted, __ATOMIC_RELAXED)) j = i;   /* asked for already */
-        for (int i = 0; i < g_pj_n && j < 0; i++)
-            if (g_pj[i].state == 0) j = i;
+        const int total = g_pj_n + g_pa_n;
+#define PJ(i) ((i) < g_pj_n ? &g_pj[i] : &g_pa[(i) - g_pj_n])
+        for (int i = 0; i < total && j < 0; i++)
+            if (PJ(i)->state == 0 && __atomic_load_n(&PJ(i)->wanted, __ATOMIC_RELAXED)) j = i;   /* asked for already */
+        for (int i = 0; i < total && j < 0; i++)
+            if (PJ(i)->state == 0) j = i;
         if (j < 0) { pthread_mutex_unlock(&g_pack_m); return NULL; }
-        g_pj[j].state = 1;
-        const vk_pack_job job = g_pj[j];
+        PJ(j)->state = 1;
+        const vk_pack_job job = *PJ(j);
         pthread_mutex_unlock(&g_pack_m);
         static int delay_ms = -1;                   /* EMOTIONALSENSE_PACK_DELAY_MS: a slow disk, to test the swap hold */
         if (delay_ms < 0) { const char *d = getenv("EMOTIONALSENSE_PACK_DELAY_MS"); delay_ms = d && *d ? atoi(d) : 0; }
@@ -1290,14 +1302,18 @@ static void *pack_worker(void *arg) {
         pack_load_job(&job);
         const uint64_t dt = pack_now_ns() - t0;
         pthread_mutex_lock(&g_pack_m);
-        g_pj[j].state = 2;
+        PJ(j)->state = 2;
+#undef PJ
         g_pack_cpu_ns += dt;
         if (--g_pj_pending == 0) {
+            if (!g_pack_ready_logged) {
+            g_pack_ready_logged = 1;
             g_pack_ready_ns = pack_now_ns() - g_pack_t0;
             psp_log("tex pack: ready after %.2f s on %d threads: %d textures, %.1f MiB in memory (%d compressed), %d skipped, "
                     "%.2f s of CPU\n", (double)g_pack_ready_ns / 1e9, g_pj_threads, g_pack_used,
                     (double)g_pack_bytes / (1024.0 * 1024.0), g_pack_estx, g_pack_unsupported + g_pack_glyph_skipped,
                     (double)g_pack_cpu_ns / 1e9);
+            }
             pthread_cond_broadcast(&g_pack_cv);
         }
         pthread_mutex_unlock(&g_pack_m);
@@ -1335,6 +1351,89 @@ static void pack_add_name(const char *name) {
     if (g_pj_n < PACK_MAX && pack_name_key(name, &key, &estx)) g_pj[g_pj_n++] = (vk_pack_job){ key, estx, 0, 0 };
 }
 
+static void pack_list(void (*cb)(const char *)) {
+#ifdef _WIN32
+    char pattern[640];
+    snprintf(pattern, sizeof pattern, "%s\\*", g_pack_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) cb(fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(g_pack_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) cb(de->d_name);
+    closedir(d);
+#endif
+}
+
+/* <pack>/.added: the launcher's upscaler rewrites it after it adds files; a change in size or mtime is the signal. */
+static int pack_mark_read(void) {
+    char path[640];
+    snprintf(path, sizeof path, "%s/.added", g_pack_dir);
+    struct stat sb;
+    long long m = 0, z = 0;
+    if (stat(path, &sb) == 0) {
+#ifdef _WIN32
+        m = (long long)sb.st_mtime * 1000000000ll;
+#else
+        m = (long long)sb.st_mtim.tv_sec * 1000000000ll + sb.st_mtim.tv_nsec;
+#endif
+        z = (long long)sb.st_size;
+    }
+    const int changed = m != g_pack_mark.mtime_ns || z != g_pack_mark.size;
+    g_pack_mark.mtime_ns = m; g_pack_mark.size = z;
+    return changed;
+}
+
+static void pack_start_threads(int want) {
+    for (int i = 0; i < want; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pack_worker, NULL) == 0) { pthread_detach(t); g_pj_threads++; }
+    }
+}
+
+static void pack_added_name(const char *name) {
+    uint64_t key;
+    int estx;
+    if (!pack_name_key(name, &key, &estx)) return;
+    int lo = 0, hi = g_pj_n - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (g_pj[mid].key == key) return;
+        if (g_pj[mid].key < key) lo = mid + 1; else hi = mid - 1;
+    }
+    for (int i = 0; i < g_pa_n; i++) {
+        if (g_pa[i].key == key) return;             /* a .png and an .estx of one key: the first seen stays */
+    }
+    if (g_pj_n + g_pa_n >= PACK_MAX || g_pa_n >= PACK_ADD_MAX) return;
+    pthread_mutex_lock(&g_pack_m);
+    g_pa[g_pa_n] = (vk_pack_job){ key, estx, 0, 0 };
+    g_pj_pending++;
+    __atomic_store_n(&g_pa_n, g_pa_n + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_pack_m);
+}
+
+/* On a scene change that is not a song: if the marker changed, take the names that are new and load them with the
+ * same workers and the same memory budget. A texture already on the GPU with the original art switches to the pack's
+ * the next time it is looked up (the cache entry made from another source is not a hit), which is the next frame
+ * that uses it, and a song holds that back until the next scene (pack_lookup). */
+static void pack_check_added(void) {
+    if (!g_pack_scanned || !g_pack_dir[0] || !pack_mark_read()) return;
+    const int before = g_pa_n;
+    pack_list(pack_added_name);
+    const int n = g_pa_n - before;
+    if (n <= 0) return;
+    g_pack_added_total += n;
+    if (!g_pack_t0) g_pack_t0 = pack_now_ns();
+    psp_log("tex pack: +%d new files\n", n);
+    pack_start_threads(n < g_pack_want_threads ? n : g_pack_want_threads);
+}
+
 static void pack_scan(void) {
     if (g_pack_scanned) return;
     g_pack_scanned = 1;
@@ -1352,23 +1451,8 @@ static void pack_scan(void) {
     uint64_t mib = max && *max ? strtoull(max, NULL, 10) : 1024u;
     g_pack_limit = mib * 1024u * 1024u;
 
-#ifdef _WIN32
-    char pattern[640];
-    snprintf(pattern, sizeof pattern, "%s\\*", g_pack_dir);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) pack_add_name(fd.cFileName);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-#else
-    DIR *d = opendir(g_pack_dir);
-    if (!d) return;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) pack_add_name(de->d_name);
-    closedir(d);
-#endif
+    pack_list(pack_add_name);
+    pack_mark_read();
     if (g_pj_n == 0) return;
     qsort(g_pj, (size_t)g_pj_n, sizeof g_pj[0], pack_job_cmp);
     int k = 0;                                      /* one job per key */
@@ -1384,10 +1468,8 @@ static void pack_scan(void) {
     if (want > 8) want = 8;
     const int sync = getenv("EMOTIONALSENSE_PACK_SYNC") && getenv("EMOTIONALSENSE_PACK_SYNC")[0] == '1';
     g_pack_t0 = pack_now_ns();
-    for (int i = 0; i < want; i++) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, pack_worker, NULL) == 0) { pthread_detach(t); g_pj_threads++; }
-    }
+    g_pack_want_threads = want;
+    pack_start_threads(want);
     if (g_pj_threads == 0) pack_worker(NULL);       /* no thread could start: load here, before the first frame */
     psp_log("tex pack: %d files, loading on %d threads%s\n", k, g_pj_threads, sync ? " (waiting for all of them)" : " in the background");
     if (sync) {
@@ -1405,6 +1487,9 @@ static void pack_want(uint64_t key) {
         if (g_pj[mid].key == key) { __atomic_store_n(&g_pj[mid].wanted, 1, __ATOMIC_RELAXED); return; }
         if (g_pj[mid].key < key) lo = mid + 1; else hi = mid - 1;
     }
+    const int na = __atomic_load_n(&g_pa_n, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < na; i++)
+        if (g_pa[i].key == key) { __atomic_store_n(&g_pa[i].wanted, 1, __ATOMIC_RELAXED); return; }
 }
 
 static vk_pack_entry *pack_lookup(uint64_t key, int w, int h) {
@@ -1434,6 +1519,7 @@ void psp_tex_pack_report(FILE *f) {
             g_pack_used, g_pack_estx, (double)g_pack_bytes / (1024.0 * 1024.0), g_pack_unsupported + g_pack_glyph_skipped,
             g_pack_unsupported, g_pack_glyph_skipped, g_pack_skipped, g_pack_held,
             g_pj_pending ? "still loading at exit" : "loading finished");
+    if (g_pack_added_total) fprintf(f, "tex pack: %d files added while the game ran\n", g_pack_added_total);
     if (!g_pj_pending && g_pack_t0)
         fprintf(f, "tex pack: loaded in %.2f s on %d threads (%.2f s of CPU), in the background of the game\n",
                 (double)g_pack_ready_ns / 1e9, g_pj_threads, (double)g_pack_cpu_ns / 1e9);
@@ -1980,7 +2066,11 @@ static int glyph_fill(uint64_t key, int w, int h, const float *uv) {
 static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     {   /* scene changes, for holding a pack swap back during a song */
         const uint32_t sc = psp_scene_now();
-        if (sc != g_scene_last) { g_scene_last = sc; __atomic_add_fetch(&g_scene_gen, 1u, __ATOMIC_RELAXED); }
+        if (sc != g_scene_last) {
+            g_scene_last = sc;
+            __atomic_add_fetch(&g_scene_gen, 1u, __ATOMIC_RELAXED);
+            if (sc != 3) pack_check_added();        /* never inside a song */
+        }
     }
     if (st->clear || !st->tex_enable) {
         g_tex_cache[g_dummy_white_slot].batch_used = g_batch_id;
@@ -2070,6 +2160,17 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
 
     const uint64_t pkey = dump_key(data_hash_orig, clut_hash, st->tex_fmt, st->tex_w, st->tex_h);
     vk_pack_entry *pack = pack_lookup(pkey, st->tex_w, st->tex_h);
+    {   /* EMOTIONALSENSE_TEX_TRACE=1: the first time a key is answered from the pack */
+        static int tr2 = -1;
+        static uint64_t seen[256];
+        static int nseen;
+        if (tr2 < 0) tr2 = getenv("EMOTIONALSENSE_TEX_TRACE") != NULL;
+        if (tr2 && pack && nseen < 256) {
+            int k = 0;
+            while (k < nseen && seen[k] != pkey) k++;
+            if (k == nseen) { seen[nseen++] = pkey; psp_log("tex: pack hit key=%016llx scene=%u\n", (unsigned long long)pkey, psp_scene_now()); }
+        }
+    }
     if (!pack && up_eligible(st) && !(pack = up_lookup(pkey))) up_note(st, pkey);
     /* A pack texture larger than one staging slot (12 MiB with frames in flight) cannot be uploaded:
      * use the game's own texture instead of writing past the slot. */

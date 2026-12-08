@@ -33,7 +33,7 @@ static int usage(void) {
         "  allegrexrecomp dis     <file> [start-addr] [count]\n"
         "  allegrexrecomp cover   <file>\n"
         "  allegrexrecomp funcs   <file> [--list]\n"
-        "  allegrexrecomp emit    <file> <outdir> [prefix]\n"
+        "  allegrexrecomp emit    <file> <outdir> [prefix] [--extern <hexaddr>]...\n"
         "  allegrexrecomp dump    <file> <addr>\n"
         "  allegrexrecomp decrypt <file> [--keys <path>]\n"
         "  allegrexrecomp kirk1   <file> [out] [--keys <path>]\n"
@@ -721,7 +721,7 @@ static int cmd_funcs(const char *path, int list) {
 
 /* ---- the emitter --------------------------------------------------------- */
 
-static int cmd_emit(const char *path, const char *outdir, const char *prefix) {
+static int cmd_emit(const char *path, const char *outdir, const char *prefix, const uint32_t *ext, int next) {
     psp_blob b;
     elf_info e;
     a_analysis an;
@@ -754,6 +754,8 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix) {
     o.module = module;
     o.imports = imp;
     o.nimports = nimp;
+    o.externs = ext;
+    o.nexterns = next;
 
     printf("module:     %s\n", module);
     printf("functions:  %d\n", an.nfuncs);
@@ -1013,7 +1015,17 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "funcs"))   return cmd_funcs(argv[2], argc > 3 && !strcmp(argv[3], "--list"));
     if (!strcmp(cmd, "emit")) {
         if (argc < 4) return usage();
-        return cmd_emit(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
+        /* emit <elf> <outdir> [prefix] [--extern <hex addr>]...: the addresses the host wraps (see emit.h) */
+        uint32_t ext[256];
+        int next = 0, k;
+        const char *prefix = NULL;
+        for (k = 4; k < argc; k++) {
+            if (!strcmp(argv[k], "--extern") && k + 1 < argc && next < 256)
+                ext[next++] = (uint32_t)strtoul(argv[++k], NULL, 16);
+            else if (!prefix) prefix = argv[k];
+            else return usage();
+        }
+        return cmd_emit(argv[2], argv[3], prefix, ext, next);
     }
     if (!strcmp(cmd, "dump")) {
         if (argc < 4) return usage();

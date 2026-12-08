@@ -272,6 +272,61 @@ static void check_fall_out(void) {
     }
 }
 
+/* A body whose last instruction is a call returns to fn->end: the epilogue
+ * there must be reached. A `jalr` used to count as terminal (round 61). */
+static void check_call_ends_body(void) {
+    static const uint32_t JALR_END[] = {
+        0x24020001u,   /* 08804000  addiu $v0,$zero,1 */
+        0x0320F809u,   /* 08804004  jalr  $t9         -- last instruction of the body */
+        0x00000000u,   /* 08804008  nop (slot) */
+        0x03E00008u,   /* 0880400C  jr    $ra         -- another function: the epilogue */
+        0x00000000u,
+    };
+    static const uint32_t JAL_MID[] = {
+        0x0C201040u,   /* 08804000  jal   0x08804100  -- last instruction of the body */
+        0x00000000u,   /* 08804004  nop (slot) */
+        0x24420001u,   /* 08804008  addiu $v0,$v0,1   -- middle of the body below */
+        0x03E00008u,   /* 0880400C  jr    $ra */
+        0x00000000u,
+    };
+    {
+        uint32_t owners[5] = { BASE, BASE, BASE, BASE + 0x0Cu, BASE + 0x0Cu };
+        a_func funcs[2];
+        memset(funcs, 0, sizeof funcs);
+        funcs[0].addr = BASE;          funcs[0].start = BASE;
+        funcs[0].end  = BASE + 0x0Cu;  funcs[0].insns = 3;
+        funcs[1].addr = BASE + 0x0Cu;  funcs[1].start = BASE + 0x0Cu;
+        funcs[1].end  = BASE + 0x14u;  funcs[1].insns = 2;
+        funcs[1].has_return = 1;
+        a_analysis an;
+        hand_built(&an, owners, 5, funcs, 2, JALR_END);
+        char *src = emit_case(&an, "t_jalr_end");
+        if (src) {
+            expect_contains(src, "psp_func_0880400C();",
+                            "a body ending in jalr continues into the next function");
+            free(src);
+        }
+    }
+    {
+        uint32_t owners[5] = { BASE, BASE, BASE + 0x0Cu, BASE + 0x0Cu, BASE + 0x0Cu };
+        a_func funcs[2];
+        memset(funcs, 0, sizeof funcs);
+        funcs[0].addr = BASE;          funcs[0].start = BASE;
+        funcs[0].end  = BASE + 0x08u;  funcs[0].insns = 2;
+        funcs[1].addr = BASE + 0x0Cu;  funcs[1].start = BASE + 0x08u;
+        funcs[1].end  = BASE + 0x14u;  funcs[1].insns = 3;
+        funcs[1].has_return = 1;
+        a_analysis an;
+        hand_built(&an, owners, 5, funcs, 2, JAL_MID);
+        char *src = emit_case(&an, "t_jal_mid");
+        if (src) {
+            expect_contains(src, "psp_at_08804008();",
+                            "a body ending in jal continues at the return site");
+            free(src);
+        }
+    }
+}
+
 static void check_slot_of_another_body(void) {
     /* Case one: a conditional branch whose delay slot is another body's first
      * instruction. On the previous behaviour this body ended in a silent
@@ -1223,6 +1278,7 @@ int main(void) {
     check_link_branch_is_a_call();
     check_jump_runs_foreign_slot();
     check_slot_is_not_an_entry();
+    check_call_ends_body();
 
     if (failures) {
         printf("\n%d check(s) failed\n", failures);

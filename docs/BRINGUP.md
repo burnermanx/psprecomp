@@ -4638,3 +4638,24 @@ before. 0 bad memory accesses, 0 dispatch misses.
 - Sound is mixed but not played to a device.
 - A window with controller input, rather than a scripted harness.
 - Near-plane clipping, fog, back-face culling, perspective-correct texturing.
+
+## A `jalr` at the end of a body is not terminal (DJMAX, round 61)
+
+`emit_function` set `last_terminal` for every indirect jump, `jalr` included. A
+`jalr` is a call: it returns to `fn->end`. When it was the last instruction of
+a body, the fall-out into the next function (`lw ra / jr ra / addiu sp,16`, the
+epilogue the compiler shared) was never emitted, and the `jr`-less body
+returned with `$sp` 16 bytes short. The DJMAX title loop did that once per
+frame: 16 bytes x 16,274 frames = the 256 KB main stack, then the stack below
+it (`sound_poll_thread`) was overwritten and the game died on `indirect call to
+0x31000000`, 4.5 minutes after the title appeared.
+
+A second shape: the body ends in a `jal` whose return site is the middle of
+another body, at an address nobody had marked as a label (so the silent-return
+branch ran, dropping the epilogue's register restores too). `mark_labels` now
+marks that return site.
+
+How it was found: `-DEMOTIONALSENSE_TRACE=ON` prints `sp NOT RESTORED by
+callee 0x...: -16` every frame (16 times in 4000 frames, always one function).
+A scan of the generated C for bodies whose last statement is `PSP_CALL_END` is
+a cheap regression check on any module.

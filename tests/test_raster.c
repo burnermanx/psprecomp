@@ -513,6 +513,97 @@ static void test_alpha_test_and_blend(void) {
           "half red over blue blends to ~(128,0,127): 0x%08X", c);
 }
 
+static void test_color_test(void) {
+    /* 4x1 texture (width=4, log2=2; height=1, log2=0), RGBA8888 (0xAABBGGRR):
+     *   0: #FF00FF (R=FF, G=00, B=FF) -> & C0C0C0 = C000C0 (matches ref)
+     *   1: #E010F0 (R=E0, G=10, B=F0) -> & C0C0C0 = C000C0 (matches ref)
+     *   2: #00FF00 (R=00, G=FF, B=00) -> & C0C0C0 = 00C000 (differs)
+     *   3: #FFD040 (R=FF, G=D0, B=40) -> & C0C0C0 = 40C0C0 (differs)
+     */
+    const uint32_t bg = 0xFFFF0000u;               /* opaque blue background */
+    const uint32_t t0 = 0xFFFF00FFu;
+    const uint32_t t1 = 0xFFF010E0u;
+    const uint32_t t2 = 0xFF00FF00u;
+    const uint32_t t3 = 0xFF40D0FFu;
+    psp_write32(TEX + 0,  t0);
+    psp_write32(TEX + 4,  t1);
+    psp_write32(TEX + 8,  t2);
+    psp_write32(TEX + 12, t3);
+
+    /* 1. GU_NOTEQUAL (3) with mask 0xC0C0C0 and ref 0xC000C0 (CE-KR magenta key). */
+    psp_ge_reset();
+    for (int i = 0; i < 4; i++) psp_write32(FB + (uint32_t)i * 4, bg);
+    begin_tex_list(3, 2, 0, 0);
+    cmd(0x27, 1);                                  /* CTE = 1 */
+    cmd(0xD8, 3);                                  /* CTST = NOTEQUAL */
+    cmd(0xD9, 0xC000C0u);                          /* CREF */
+    cmd(0xDA, 0xC0C0C0u);                          /* CMSK */
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 4, 1, 4, 1, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == bg, "ctest NOTEQUAL drops #FF00FF: 0x%08X", pixel(0, 0));
+    CHECK(pixel(1, 0) == bg, "ctest NOTEQUAL drops #E010F0: 0x%08X", pixel(1, 0));
+    CHECK(pixel(2, 0) == t2, "ctest NOTEQUAL keeps #00FF00: 0x%08X", pixel(2, 0));
+    CHECK(pixel(3, 0) == t3, "ctest NOTEQUAL keeps #FFD040: 0x%08X", pixel(3, 0));
+
+    /* 2. GU_EQUAL (2) with same mask/ref: keeps magenta-class, drops others. */
+    psp_ge_reset();
+    for (int i = 0; i < 4; i++) psp_write32(FB + (uint32_t)i * 4, bg);
+    begin_tex_list(3, 2, 0, 0);
+    cmd(0x27, 1);
+    cmd(0xD8, 2);                                  /* CTST = EQUAL */
+    cmd(0xD9, 0xC000C0u);
+    cmd(0xDA, 0xC0C0C0u);
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 4, 1, 4, 1, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == t0, "ctest EQUAL keeps #FF00FF: 0x%08X", pixel(0, 0));
+    CHECK(pixel(1, 0) == t1, "ctest EQUAL keeps #E010F0: 0x%08X", pixel(1, 0));
+    CHECK(pixel(2, 0) == bg, "ctest EQUAL drops #00FF00: 0x%08X", pixel(2, 0));
+    CHECK(pixel(3, 0) == bg, "ctest EQUAL drops #FFD040: 0x%08X", pixel(3, 0));
+
+    /* 3. GU_NEVER (0): drops every pixel. */
+    psp_ge_reset();
+    for (int i = 0; i < 4; i++) psp_write32(FB + (uint32_t)i * 4, bg);
+    begin_tex_list(3, 2, 0, 0);
+    cmd(0x27, 1);
+    cmd(0xD8, 0);                                  /* CTST = NEVER */
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 4, 1, 4, 1, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == bg && pixel(2, 0) == bg,
+          "ctest NEVER drops all pixels: 0x%08X 0x%08X", pixel(0, 0), pixel(2, 0));
+
+    /* 4. ctest_enable = 0: even with GU_NEVER set, nothing is discarded. */
+    psp_ge_reset();
+    for (int i = 0; i < 4; i++) psp_write32(FB + (uint32_t)i * 4, bg);
+    begin_tex_list(3, 2, 0, 0);
+    cmd(0x27, 0);                                  /* CTE = 0 */
+    cmd(0xD8, 0);                                  /* CTST = NEVER (ignored) */
+    tvertex(0, 0, 0, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 4, 1, 4, 1, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == t0 && pixel(1, 0) == t1 && pixel(2, 0) == t2 && pixel(3, 0) == t3,
+          "ctest disabled writes all pixels: 0x%08X 0x%08X", pixel(0, 0), pixel(3, 0));
+
+    /* 5. Clear mode ignores color test even with CTE=1 and CTST=NEVER. */
+    psp_ge_reset();
+    for (int i = 0; i < 4; i++) psp_write32(FB + (uint32_t)i * 4, bg);
+    begin_tex_list(3, 2, 0, 0);
+    cmd(0x27, 1);
+    cmd(0xD8, 0);                                  /* CTST = NEVER */
+    cmd(0xD3, (7u << 8) | 1);                      /* CLEAR on */
+    tvertex(0, 0, 0, 0, 0, 0xFF112233u);
+    tvertex(1, 4, 1, 4, 1, 0xFF112233u);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(0, 0) == 0xFF112233u, "clear mode ignores color test: 0x%08X", pixel(0, 0));
+}
+
 static void test_clear_mode_and_scissor(void) {
     psp_write32(TEX, 0xFF00FF00u);
     psp_ge_reset();
@@ -839,6 +930,7 @@ int main(void) {
     test_texfilter_bilinear();
     test_clut4_swizzled();
     test_alpha_test_and_blend();
+    test_color_test();
     test_clear_mode_and_scissor();
     test_dxt1();
     test_dxt3();
@@ -863,6 +955,7 @@ int main(void) {
         test_texfilter_bilinear();
         test_clut4_swizzled();
         test_alpha_test_and_blend();
+        test_color_test();
         test_clear_mode_and_scissor();
         test_dxt1();
         test_dxt3();

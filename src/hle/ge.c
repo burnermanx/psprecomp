@@ -60,6 +60,7 @@
 #define GE_ABE          0x21
 #define GE_ATE          0x22
 #define GE_ZTE          0x23
+#define GE_CTE          0x27
 #define GE_ZSCALE       0x44
 #define GE_ZPOS         0x47
 #define GE_RNORM        0x51
@@ -114,6 +115,9 @@
 #define GE_CLEAR        0xD3
 #define GE_SCISSOR1     0xD4
 #define GE_SCISSOR2     0xD5
+#define GE_CTST         0xD8
+#define GE_CREF         0xD9
+#define GE_CMSK         0xDA
 #define GE_ATST         0xDB
 #define GE_ALPHA        0xDF
 #define GE_SFIX         0xE0
@@ -376,6 +380,10 @@ void psp_ge_reset(void) {
     g_ds.clut_mask = 0xFF;
     g_ds.atest_func = 1;
     g_ds.atest_mask = 0xFF;
+    g_ds.ctest_enable = 0;
+    g_ds.ctest_func = 1;
+    g_ds.ctest_ref = 0;
+    g_ds.ctest_mask = 0xFFFFFFu;
     g_ds.tex_w = g_ds.tex_h = 1;
     g_ds.tex_alpha = 1;
     g_ds.sc_x1 = 479;
@@ -789,6 +797,7 @@ static void run_list(ge_queue *q) {
         case GE_TME:   g_ds.tex_enable = arg & 1; break;
         case GE_ABE:   g_ds.blend = arg & 1; break;
         case GE_ATE:   g_ds.atest = arg & 1; break;
+        case GE_CTE:   g_ds.ctest_enable = arg & 1; break;
         case GE_SHADE: g_ds.gouraud = arg & 1; break;
         case GE_AMC:   g_material = (g_material & 0xFF000000u) | arg; break;
         case GE_AMA:   g_material = (g_material & 0x00FFFFFFu) | ((arg & 0xFF) << 24); break;
@@ -874,6 +883,9 @@ static void run_list(ge_queue *q) {
             g_ds.sc_y1 = (int)((arg >> 10) & 0x3FF);
             break;
 
+        case GE_CTST:  g_ds.ctest_func = (int)(arg & 3); break;
+        case GE_CREF:  g_ds.ctest_ref = arg & 0xFFFFFFu; break;
+        case GE_CMSK:  g_ds.ctest_mask = arg & 0xFFFFFFu; break;
         case GE_ATST:
             g_ds.atest_func = (int)(arg & 7);
             g_ds.atest_ref = (int)((arg >> 8) & 0xFF);

@@ -9,8 +9,8 @@
  * game's.
  *
  * Per pixel, in order: clear mode short-circuits everything; otherwise vertex
- * colour, texture function, alpha test, depth test, blend, write. Stencil,
- * fog, dithering, colour test and logic ops are not implemented.
+ * colour, texture function, colour test, alpha test, depth test, blend, write.
+ * Stencil, fog, dithering and logic ops are not implemented.
  */
 
 #include "psprecomp/render.h"
@@ -262,6 +262,18 @@ static uint32_t tex_combine(const psp_draw_state *st, uint32_t t, uint32_t c) {
     return rgba(r, g, b, a);
 }
 
+static int color_pass(const psp_draw_state *st, uint32_t c) {
+    uint32_t mask = st->ctest_mask & 0x00FFFFFFu;
+    uint32_t src = (c & 0x00FFFFFFu) & mask;
+    uint32_t ref = (st->ctest_ref & 0x00FFFFFFu) & mask;
+    switch (st->ctest_func & 3) {
+    case 0:  return 0;          /* GU_NEVER */
+    case 1:  return 1;          /* GU_ALWAYS */
+    case 2:  return src == ref; /* GU_EQUAL */
+    default: return src != ref; /* GU_NOTEQUAL */
+    }
+}
+
 static int alpha_pass(const psp_draw_state *st, uint32_t c) {
     int a = (int)A(c) & st->atest_mask, ref = st->atest_ref & st->atest_mask;
     switch (st->atest_func) {
@@ -373,6 +385,7 @@ static void fragment(const psp_draw_state *st, int x, int y, uint32_t c, float u
         if (st->tex_enable) {
             c = tex_combine(st, tex_sample(st, u, v), c);
         }
+        if (st->ctest_enable && !color_pass(st, c)) return;
         if (st->atest && !alpha_pass(st, c)) return;
         if (st->ztest && have_z) {
             if (!depth_pass(st->zfunc, z, psp_read16(zat))) return;

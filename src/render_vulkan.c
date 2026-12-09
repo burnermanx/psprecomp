@@ -89,6 +89,8 @@ typedef struct {
     int32_t  tex_h;
     uint32_t flags;
     uint32_t tex_env;
+    uint32_t ctest_ref;  /* bits 0..23: 0x00BBGGRR ref, bits 24..25: func (0..3), bit 31: enable */
+    uint32_t ctest_mask; /* bits 0..23: 0x00BBGGRR mask */
 } vk_push_constants;
 
 typedef struct {
@@ -3809,7 +3811,8 @@ static void xj_record(const vk_draw_cmd *c) {
     /* units: a call is one unit up to 12 vertices (a sprite is 6, a strip quad 6), else pieces of 6 */
     const uint32_t n = c->vert_count, chunk = n <= 12 ? n : 6;
     uint64_t state = c->pipe_key * 0x9E3779B97F4A7C15ull + (uint64_t)c->tex_slot * 131u + (uint64_t)c->pc.flags * 7u +
-                     (uint64_t)(uint32_t)c->pc.tex_w * 31u + (uint64_t)(uint32_t)c->pc.tex_h;
+                     (uint64_t)(uint32_t)c->pc.tex_w * 31u + (uint64_t)(uint32_t)c->pc.tex_h +
+                     (uint64_t)c->pc.ctest_ref * 17u + (uint64_t)c->pc.ctest_mask * 23u;
     for (uint32_t o = 0; o < n && j->nu < XJ_MAX_UNITS; o += chunk) {
         const uint32_t cnt = chunk < n - o ? chunk : n - o;
         float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
@@ -3944,11 +3947,20 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
                      ((tex_bilinear(st) ? 8192u : 0u)) |   /* F_BILINEAR */
                      ((tex_bilinear(st) && g_scale > 1 && g_hw_linear) ? 16384u : 0u);  /* F_HWLINEAR */
 
+    uint32_t ctest_ref = (!st->clear && st->ctest_enable)
+        ? ((st->ctest_ref & 0x00FFFFFFu) | ((uint32_t)(st->ctest_func & 3) << 24) | 0x80000000u)
+        : 0u;
+    uint32_t ctest_mask = (!st->clear && st->ctest_enable)
+        ? (st->ctest_mask & 0x00FFFFFFu)
+        : 0u;
+
     vk_push_constants pc = {
         .tex_w = (int32_t)(st->tex_w * (int)g_uv_scale),
         .tex_h = (int32_t)(st->tex_h * (int)g_uv_scale),
         .flags = flags,
-        .tex_env = st->tex_env
+        .tex_env = st->tex_env,
+        .ctest_ref = ctest_ref,
+        .ctest_mask = ctest_mask
     };
 
     int sc_x = sx0, sc_y = sy0, sc_w = sx1 - sx0 + 1, sc_h = sy1 - sy0 + 1;

@@ -83,6 +83,11 @@ typedef struct {
     int      atest;          /* ATE */
     int      atest_func, atest_ref, atest_mask; /* ATST */
 
+    int      ctest_enable;   /* CTE */
+    int      ctest_func;     /* CTST: 0 never, 1 always, 2 equal, 3 not-equal */
+    uint32_t ctest_ref;      /* CREF: 0x00BBGGRR */
+    uint32_t ctest_mask;     /* CMSK: 0x00BBGGRR */
+
     int      sc_x0, sc_y0, sc_x1, sc_y1;        /* SCISSOR1/2, inclusive */
 
     int      ztest;          /* ZTE */

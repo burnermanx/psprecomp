@@ -1,5 +1,5 @@
 #version 450
-/* PSP GE fragment: texture sample, texture function, alpha test.
+/* PSP GE fragment: texture sample, texture function, color test, alpha test.
  *
  * The push constant carries the draw state the shader needs. Bit layout of
  * `flags` is defined by render_vulkan.c next to vk_push_constants; keep the
@@ -20,6 +20,8 @@ layout(push_constant) uniform PC {
     int  tex_h;
     uint flags;
     uint tex_env;
+    uint ctest_ref;  /* bits 0..23: 0x00BBGGRR ref, bits 24..25: func, bit 31: enable */
+    uint ctest_mask; /* bits 0..23: 0x00BBGGRR mask */
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D tex;
@@ -150,6 +152,20 @@ void main() {
         else if ((pc.flags & F_HWLINEAR) != 0u)  t = sample_hw(v_uv);
         else                                     t = sample_bilinear(v_uv);
         outc = clamp(combine(t, c), ivec4(0), ivec4(255));
+    }
+
+    if ((pc.flags & F_CLEAR) == 0u && (pc.ctest_ref & 0x80000000u) != 0u) {
+        uint cf = (pc.ctest_ref >> 24) & 3u;
+        uint mask = pc.ctest_mask & 0x00FFFFFFu;
+        uint rgb = uint(outc.r) | (uint(outc.g) << 8) | (uint(outc.b) << 16);
+        uint msrc = rgb & mask;
+        uint mref = (pc.ctest_ref & 0x00FFFFFFu) & mask;
+        bool cpass;
+        if (cf == 0u)      cpass = false;
+        else if (cf == 1u) cpass = true;
+        else if (cf == 2u) cpass = (msrc == mref);
+        else               cpass = (msrc != mref);
+        if (!cpass) discard;
     }
 
     if ((pc.flags & F_ATEST) != 0u) {

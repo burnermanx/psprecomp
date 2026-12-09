@@ -221,23 +221,131 @@ static void unescape_name(const char *in, char *out, size_t cap) {
 #endif
 }
 
+static int ascii_tolower(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static int ascii_strncasecmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int ca = ascii_tolower((unsigned char)a[i]);
+        int cb = ascii_tolower((unsigned char)b[i]);
+        if (ca != cb || ca == 0) return ca - cb;
+    }
+    return 0;
+}
+
+#ifndef _WIN32
+static int ascii_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = ascii_tolower((unsigned char)*a++);
+        int cb = ascii_tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return ascii_tolower((unsigned char)*a) - ascii_tolower((unsigned char)*b);
+}
+
+static void path_join(char *dst, size_t cap, const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la + 1 + lb + 1 > cap) {
+        if (cap) dst[0] = '\0';
+        return;
+    }
+    memcpy(dst, a, la);
+    dst[la] = '/';
+    memcpy(dst + la + 1, b, lb + 1);
+}
+
+/* The PSP Memory Stick is FAT32 (case-insensitive). On case-sensitive host
+ * filesystems (Linux/Android), fall back to component-wise case-insensitive
+ * lookup under <root>/ms when the exact path does not exist. */
+static void resolve_ms_case_insensitive(const char *base, const char *rel, char *out, size_t cap) {
+    path_join(out, cap, base, rel);
+    struct stat st;
+    if (!rel[0] || !out[0] || stat(out, &st) == 0) return;
+
+    char cur[1024];
+    size_t blen = strlen(base);
+    if (blen >= sizeof cur) return;
+    memcpy(cur, base, blen + 1);
+
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        char seg[256];
+        if (len >= sizeof seg) len = sizeof seg - 1;
+        memcpy(seg, p, len);
+        seg[len] = '\0';
+
+        char cand[1024];
+        path_join(cand, sizeof cand, cur, seg);
+        if (cand[0] && stat(cand, &st) == 0) {
+            memcpy(cur, cand, strlen(cand) + 1);
+        } else {
+            DIR *d = opendir(cur);
+            int found = 0;
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d)) != NULL) {
+                    if (ascii_strcasecmp(de->d_name, seg) == 0) {
+                        path_join(cand, sizeof cand, cur, de->d_name);
+                        if (cand[0]) {
+                            memcpy(cur, cand, strlen(cand) + 1);
+                            found = 1;
+                        }
+                        break;
+                    }
+                }
+                closedir(d);
+            }
+            if (!found) {
+                /* Component does not exist yet (e.g. O_CREAT / Mkdir): append remaining verbatim. */
+                path_join(out, cap, cur, p);
+                return;
+            }
+        }
+        p = slash ? (slash + 1) : (p + len);
+    }
+    size_t clen = strlen(cur);
+    if (clen < cap) memcpy(out, cur, clen + 1);
+}
+#endif
+
 /* Rewrite a PSP path into a host path. The device prefix becomes a
  * subdirectory so a disc image and a memory-stick image can coexist under one
- * root without colliding. */
+ * root without colliding. Handles both `ms0:/...` and `ms0:...` (no leading
+ * slash) and resolves `ms0:` case-insensitively on POSIX hosts. */
 static void map_path(const char *guest, char *out, size_t cap) {
     const char *p = guest;
     const char *sub = "disc";
 
-    if      (!strncmp(p, "disc0:", 6)) { p += 6; sub = "disc"; }
-    else if (!strncmp(p, "umd0:",  5)) { p += 5; sub = "disc"; }
-    else if (!strncmp(p, "ms0:",   4)) { p += 4; sub = "ms";   }
-    else if (!strncmp(p, "flash0:",7)) { p += 7; sub = "flash";}
-    else if (!strncmp(p, "host0:", 6)) { p += 6; sub = "host"; }
+    if      (!ascii_strncasecmp(p, "disc0:", 6)) { p += 6; sub = "disc"; }
+    else if (!ascii_strncasecmp(p, "umd0:",  5)) { p += 5; sub = "disc"; }
+    else if (!ascii_strncasecmp(p, "ms0:",   4)) { p += 4; sub = "ms";   }
+    else if (!ascii_strncasecmp(p, "flash0:",7)) { p += 7; sub = "flash";}
+    else if (!ascii_strncasecmp(p, "host0:", 6)) { p += 6; sub = "host"; }
 
     while (*p == '/' || *p == '\\') p++;
+    char norm[1024];
+    size_t ni = 0;
+    for (; *p && ni + 1 < sizeof norm; p++)
+        norm[ni++] = (*p == '\\') ? '/' : *p;
+    norm[ni] = '\0';
+
     char esc[1024];
-    escape_name(p, esc, sizeof esc);
-    snprintf(out, cap, "%s/%s/%s", g_disc_root[0] && !strcmp(sub, "disc") ? g_disc_root : g_root, sub, esc);
+    escape_name(norm, esc, sizeof esc);
+    const char *root = (g_disc_root[0] && !strcmp(sub, "disc")) ? g_disc_root : g_root;
+#ifndef _WIN32
+    if (!strcmp(sub, "ms")) {
+        char base[1024];
+        snprintf(base, sizeof base, "%s/ms", root);
+        resolve_ms_case_insensitive(base, esc, out, cap);
+        return;
+    }
+#endif
+    snprintf(out, cap, "%s/%s/%s", root, sub, esc);
 }
 
 static void hle_Open(void) {

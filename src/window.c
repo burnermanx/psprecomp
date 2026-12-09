@@ -4,6 +4,7 @@
 #include "psprecomp/log.h"
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
+#include "psprecomp/perf.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,6 +270,8 @@ void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }
 void psp_window_set_overlay_rects(psp_overlay_rects_fn fn) { (void)fn; }
 int psp_window_overlay_rects(int (*r)[4], int max) { (void)r; (void)max; return 0; }
+void psp_window_set_overlay_gen(psp_overlay_gen_fn fn) { (void)fn; }
+uint64_t psp_window_overlay_gen(void) { return 0; }
 int psp_window_vk_flagged(void) { return 0; }
 int psp_window_vk_extensions(const char **names, unsigned *n) { (void)names; (void)n; return -1; }
 const char *psp_window_vk_error(void) { return "this window is not an SDL window"; }
@@ -597,7 +600,65 @@ static atomic_int g_touch_ly = 128;
 static psp_overlay_fn g_overlay;
 static psp_overlay_needs_fn g_overlay_needs;
 static psp_overlay_rects_fn g_overlay_rects;
+static psp_overlay_gen_fn g_overlay_gen;
 static uint32_t *g_px_ov;           /* scratch copy the overlay draws on */
+
+/* The overlay as a layer (round 64): when the host gives a generation number (psp_window_set_overlay_gen) and the overlay does not
+ * read the frame, what it draws is a function of that number only. Drawn once over black and once over white (the two give the
+ * colour and the coverage, as in the Vulkan direct present), kept as premultiplied RGBA, and laid over each frame by the
+ * rectangle it touches: a still dialog costs a blend of its own box a frame instead of drawing it again. Returns 0 when the
+ * overlay draws nothing. */
+static uint32_t *g_lay;
+static int g_lay_w, g_lay_h, g_lay_on, g_lay_box[4];
+static uint64_t g_lay_gen;
+
+static int overlay_layer_apply(uint32_t *px, int w, int h, uint64_t gen) {
+    if (!g_lay || w != g_lay_w || h != g_lay_h || gen != g_lay_gen) {
+        const size_t n = (size_t)w * (size_t)h;
+        if (!g_lay || w != g_lay_w || h != g_lay_h) {
+            free(g_lay);
+            g_lay = (uint32_t *)malloc(n * 4u * 2u);          /* the layer, then the white pass */
+            if (!g_lay) return g_overlay(px, w, h);
+        }
+        uint32_t *wht = g_lay + n;
+        memset(g_lay, 0, n * 4u);
+        g_lay_w = w; g_lay_h = h; g_lay_gen = gen;
+        g_lay_on = g_overlay(g_lay, w, h);
+        if (g_lay_on) {
+            memset(wht, 0xFF, n * 4u);
+            g_overlay(wht, w, h);
+            int x0 = w, y0 = h, x1 = 0, y1 = 0;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    const uint32_t b = g_lay[(size_t)y * w + x], v = wht[(size_t)y * w + x];
+                    const uint32_t dr = ((v & 255u) - (b & 255u)) & 255u, dg = (((v >> 8) & 255u) - ((b >> 8) & 255u)) & 255u,
+                                   db = (((v >> 16) & 255u) - ((b >> 16) & 255u)) & 255u;
+                    const uint32_t a = 255u - (dr + dg + db) / 3u;
+                    g_lay[(size_t)y * w + x] = (b & 0x00FFFFFFu) | (a << 24);
+                    if (a || (b & 0x00FFFFFFu)) { if (x < x0) x0 = x; if (x >= x1) x1 = x + 1; if (y < y0) y0 = y; if (y >= y1) y1 = y + 1; }
+                }
+            g_lay_box[0] = x0; g_lay_box[1] = y0; g_lay_box[2] = x1; g_lay_box[3] = y1;
+            if (x0 >= x1) g_lay_on = 0;
+        }
+    }
+    if (!g_lay_on) return 0;
+    for (int y = g_lay_box[1]; y < g_lay_box[3]; y++)
+        for (int x = g_lay_box[0]; x < g_lay_box[2]; x++) {
+            const uint32_t l = g_lay[(size_t)y * w + x], ia = 255u - (l >> 24);
+            if (ia == 0) { px[(size_t)y * w + x] = l | 0xFF000000u; continue; }       /* opaque: the layer's colour */
+            const uint32_t d = px[(size_t)y * w + x];
+            /* two channels at once: x * ia / 255 rounded, as (v + (v >> 8)) >> 8 of v = x * ia + 128 */
+            uint32_t rb = (d & 0x00FF00FFu) * ia + 0x00800080u, g = (d & 0x0000FF00u) / 256u * ia + 0x80u;
+            rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+            g = ((g + (g >> 8)) >> 8) & 0xFFu;
+            const uint32_t lrb = l & 0x00FF00FFu, lg = (l >> 8) & 0xFFu;
+            uint32_t srb = lrb + rb, sg = lg + g;              /* premultiplied colour + what shows through; clamp each channel */
+            srb = (srb | (((srb >> 8) & 0x00010001u) * 255u)) & 0x00FF00FFu;
+            if (sg > 255u) sg = 255u;
+            px[(size_t)y * w + x] = 0xFF000000u | srb | (sg << 8);
+        }
+    return 1;
+}
 static int g_vk_window;             /* created as a Vulkan window (direct present asked for) */
 static atomic_int g_direct_state;   /* what the renderer said: 0 not yet, 1 swapchain attached, -1 not available */
 static char g_vk_err[256];
@@ -963,7 +1024,30 @@ static int present_main(void *arg) {
                 if (g_px_ov) {
                     psp_display_copy_latest(g_px_ov, &snap_seq);
                     src = g_px_ov;      /* the overlay returns 0 when it left the frame as it was */
-                    if (g_overlay(g_px_ov, tex_w, tex_h)) {
+                    const uint64_t ov0 = psp_perf_on ? psp_host_mono_us() : 0;
+                    const uint64_t ov_gen = g_overlay_gen && !psp_window_overlay_needs_frame() ? g_overlay_gen() : 0;
+                    /* a shot with the layer path also draws the overlay the direct way on the same frame and logs how far apart they are */
+                    static int chk_on = -1; static uint32_t *chk_px;
+                    if (chk_on < 0) chk_on = getenv("EMOTIONALSENSE_OVERLAY_SHOT") != NULL;
+                    if (chk_on && ov_gen && !chk_px) chk_px = (uint32_t *)malloc(sizeof g_px);
+                    const int chk = chk_on && ov_gen && chk_px;
+                    if (chk) memcpy(chk_px, g_px_ov, (size_t)tex_w * (size_t)tex_h * 4u);
+                    const int ov_drew = ov_gen ? overlay_layer_apply(g_px_ov, tex_w, tex_h, ov_gen) : g_overlay(g_px_ov, tex_w, tex_h);
+                    if (chk) {
+                        g_overlay(chk_px, tex_w, tex_h);
+                        unsigned long long nd = 0; int mx = 0;
+                        for (size_t i = 0; i < (size_t)tex_w * (size_t)tex_h; i++) {
+                            const uint32_t a = g_px_ov[i] | 0xFF000000u, b = chk_px[i] | 0xFF000000u;
+                            if (a == b) continue;
+                            nd++;
+                            for (int sh = 0; sh < 24; sh += 8) { int d = (int)((a >> sh) & 255u) - (int)((b >> sh) & 255u); if (d < 0) d = -d; if (d > mx) mx = d; }
+                        }
+                        static unsigned long long chk_n; static int chk_max; static unsigned long long chk_px_n;
+                        chk_n++; chk_px_n += nd; if (mx > chk_max) chk_max = mx;
+                        if ((chk_n & 63) == 1) psp_log("overlay check: layer vs direct, frame %llu: %llu pixels differ, max %d (worst so far %d, %llu pixels over %llu frames)\n", chk_n, nd, mx, chk_max, chk_px_n, chk_n);
+                    }
+                    if (psp_perf_on) { psp_perf_add(PSP_PERF_OVERLAY_US, psp_host_mono_us() - ov0); psp_perf_count(PSP_PERF_OVERLAY_CALLS); }
+                    if (ov_drew) {
                         /* EMOTIONALSENSE_OVERLAY_SHOT=<file.ppm>: keep the first
                          * overlaid frame (a test aid: the compositor is not
                          * capturable from a script). */
@@ -1467,6 +1551,8 @@ void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { g_overlay_nee
 int psp_window_overlay_needs_frame(void) { return g_overlay_needs ? g_overlay_needs() : 0; }
 void psp_window_set_overlay_rects(psp_overlay_rects_fn fn) { g_overlay_rects = fn; }
 int psp_window_overlay_rects(int (*r)[4], int max) { return g_overlay_rects ? g_overlay_rects(r, max) : 0; }
+void psp_window_set_overlay_gen(psp_overlay_gen_fn fn) { g_overlay_gen = fn; }
+uint64_t psp_window_overlay_gen(void) { return g_overlay_gen ? g_overlay_gen() : 0; }
 
 int psp_window_vk_flagged(void) { return g_vk_window; }
 const char *psp_window_vk_error(void) { return g_vk_err[0] ? g_vk_err : "no error"; }
@@ -1556,6 +1642,8 @@ void psp_window_set_overlay_needs_frame(psp_overlay_needs_fn fn) { (void)fn; }
 int psp_window_overlay_needs_frame(void) { return 0; }
 void psp_window_set_overlay_rects(psp_overlay_rects_fn fn) { (void)fn; }
 int psp_window_overlay_rects(int (*r)[4], int max) { (void)r; (void)max; return 0; }
+void psp_window_set_overlay_gen(psp_overlay_gen_fn fn) { (void)fn; }
+uint64_t psp_window_overlay_gen(void) { return 0; }
 int psp_window_vk_flagged(void) { return 0; }
 int psp_window_vk_extensions(const char **names, unsigned *n) { (void)names; (void)n; return -1; }
 const char *psp_window_vk_error(void) { return "this window is not an SDL window"; }

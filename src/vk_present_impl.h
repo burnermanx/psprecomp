@@ -56,6 +56,8 @@ static VkDeviceMemory   g_ov_bmem;
 static uint32_t        *g_ov_bptr;
 static uint32_t        *g_ov_blk, *g_ov_wht, *g_ov_prev;    /* CPU: over black, over white, last uploaded */
 static int              g_ov_prev_on;
+static uint64_t         g_ov_gen_try, g_ov_gen_done;     /* the overlay's generation (psp_window_overlay_gen) of the last decision / of the last presented frame */
+static int              g_ov_try_on, g_ov_gen_on;        /* ... and whether that decision had a layer */
 static int              g_ov_prev_rect;       /* what g_ov_prev holds is a rectangle layer ... */
 static int              g_ov_prev_rn;         /* ... of these rectangles (pixels) */
 static int              g_ov_prev_r[8][4];
@@ -815,9 +817,24 @@ static int dp_overlay_rects(int (*out)[4]) {
     return m;
 }
 
+static int dp_overlay_decide(int *fresh);
 /* Decide the overlay layer for this presentation. Returns 1 when there is one; *fresh is set when
  * its pixels differ from what the overlay texture holds (g_ov_blk/g_ov_wht -> g_ov_prev). */
 static int dp_overlay(int *fresh) {
+    *fresh = 0;
+    /* Same generation as at the last presented frame and nothing to read from the frame: the layer on the GPU is right. */
+    const uint64_t gen = psp_window_overlay_gen();
+    if (gen && gen == g_ov_gen_done && !psp_window_overlay_needs_frame()) {
+        g_ov_gen_try = gen; g_ov_try_on = g_ov_gen_on;
+        if (psp_perf_on) psp_perf_count(PSP_PERF_OVERLAY_REUSE);
+        return g_ov_gen_on;
+    }
+    g_ov_gen_try = gen;
+    g_ov_try_on = dp_overlay_decide(fresh);
+    return g_ov_try_on;
+}
+
+static int dp_overlay_decide(int *fresh) {
     *fresh = 0;
     const size_t n = (size_t)VW * (size_t)VH;
     if (!g_ov_blk) {
@@ -1097,7 +1114,11 @@ static int dp_present_locked(int refit, float phi) {
     int ov_fresh = 0;
     int ov_on;
     if (extra && fvb == g_ov_last_vb) ov_on = g_ov_last_on;     /* the overlay changes per guest vblank, not per refresh */
-    else { ov_on = dp_overlay(&ov_fresh); g_ov_last_on = ov_on; g_ov_last_vb = fvb; }
+    else {
+        const uint64_t o0 = psp_perf_on ? dp_us() : 0;
+        ov_on = dp_overlay(&ov_fresh); g_ov_last_on = ov_on; g_ov_last_vb = fvb;
+        if (psp_perf_on) { psp_perf_add(PSP_PERF_OVERLAY_US, dp_us() - o0); psp_perf_count(PSP_PERF_OVERLAY_CALLS); }
+    }
     if (ov_on && ov_fresh) {
         /* The staging memory is about to change: the frame still in flight may be copying from it. */
         w0 = dp_us();
@@ -1404,6 +1425,7 @@ static int dp_present_locked(int refit, float phi) {
         fprintf(g_phl, "P %llu %llu %llu %.4f %llu %s %llu\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
                 (unsigned long long)g_phl_jvb, (double)g_phl_phi, (unsigned long long)g_phl_tp, hold ? "hold" : extra && !did_extra ? "no-journal" : *g_phl_why ? g_phl_why : "-", (unsigned long long)fvb);
     g_presented_vb = fvb;
+    g_ov_gen_done = g_ov_gen_try; g_ov_gen_on = g_ov_try_on;     /* queued: the layer on the GPU is the one of this generation */
     if (ov_on && ov_fresh) {
         if (g_ov_upl_n > 0) {
             for (int i = 0; i < g_ov_upl_n; i++)

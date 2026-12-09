@@ -88,6 +88,16 @@ typedef int (*psp_overlay_rects_fn)(int (*r)[4], int max);
 void psp_window_set_overlay_rects(psp_overlay_rects_fn fn);
 int psp_window_overlay_rects(int (*r)[4], int max);
 
+/* An overlay whose picture changes rarely says so: `fn` returns a number that changes whenever what
+ * the overlay would draw changes (a dialog opened, a row picked), and the same number while it does
+ * not. 0 means "unknown, may differ every frame" (the default, and what to return while something
+ * animates). With the same nonzero number as at the last presented frame, and no frame to read for it
+ * (needs_frame above is 0), the Vulkan direct present keeps the layer it already uploaded and does not
+ * call the overlay at all. Called on the present thread, once per presented frame. */
+typedef uint64_t (*psp_overlay_gen_fn)(void);
+void psp_window_set_overlay_gen(psp_overlay_gen_fn fn);
+uint64_t psp_window_overlay_gen(void);
+
 /* Drawable height in pixels, or 0 when there is no window. */
 int psp_window_height(void);
 void psp_window_report_modes(void);        /* writes the vrr and (auto) high fps decisions into the renderer report; call after psp_report_clear */

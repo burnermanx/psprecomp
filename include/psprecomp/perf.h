@@ -53,6 +53,9 @@ enum {
     PSP_PERF_HFPS_US,       /* ... presenter time spent on them, microseconds */
     PSP_PERF_HFPS_FX_UNITS, /* effect units interpolated, summed over the published frames */
     PSP_PERF_HFPS_FX_FRAMES,/* published frames that had effect units */
+    PSP_PERF_OVERLAY_US,    /* time dp_overlay took (the overlay drawn, or its layer reused), microseconds */
+    PSP_PERF_OVERLAY_CALLS, /* ... calls */
+    PSP_PERF_OVERLAY_REUSE, /* ... of which reused the last layer (the overlay's generation had not changed) */
     PSP_PERF_N
 };
 /* GPU time per stage (Vulkan timestamp queries, read once the fence has signalled): `ns` is one

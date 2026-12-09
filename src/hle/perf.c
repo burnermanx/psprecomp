@@ -133,7 +133,7 @@ static void report(int n, uint64_t dt_us) {
              "perf[%d]: vblank/s=%.1f switches/s=%.0f parks/s=%.0f park_to/s=%.0f baton_wake/s=%.0f "
              "baton_useless/s=%.0f handover_wait/s=%.0f preempt/s=%.0f hold_max_ms=%.1f frame_ms avg=%.2f max=%.2f | "
              "vk flush/s=%.0f full/s=%.0f gpu_wait_ms/s=%.1f up_MB/s=%.2f up_skip/s=%.0f rb_MB/s=%.2f rb_skip/s=%.0f present_MB/s=%.2f | "
-             "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f pub_wait_ms/s=%.1f | "
+             "present=%s shown/s=%.1f present_ms=%.2f wait_ms=%.2f ov_rb/s=%.1f pub_wait_ms/s=%.1f ov_calls/s=%.1f ov_reuse/s=%.1f ov_us/call=%.1f ov_ms/s=%.2f | "
              "gpu_ms/frame upload=%.2f/%.2f batch=%.2f/%.2f publish=%.2f/%.2f blit=%.2f/%.2f overlay=%.2f/%.2f (avg/max) | "
              "hfps extra/s=%.1f cpu_ms=%.2f gpu_ms/extra=%.2f fx_units/s=%.1f fx_frames/s=%.1f | "
              "audio blocks/s=%.0f underruns=%llu (+%llu) cb/s=%.0f cb_gap_max_ms=%.1f queue_ms min=%.1f max=%.1f\n",
@@ -146,6 +146,8 @@ static void report(int n, uint64_t dt_us) {
              D(PSP_PERF_PRESENTS) > 0 ? D(PSP_PERF_PRESENT_US) / D(PSP_PERF_PRESENTS) / 1000.0 : 0.0,
              D(PSP_PERF_PRESENTS) > 0 ? D(PSP_PERF_PRESENT_WAIT_US) / D(PSP_PERF_PRESENTS) / 1000.0 : 0.0,
              D(PSP_PERF_OVERLAY_RB), D(PSP_PERF_PUB_WAIT_US) / 1000.0,
+             D(PSP_PERF_OVERLAY_CALLS), D(PSP_PERF_OVERLAY_REUSE),
+             D(PSP_PERF_OVERLAY_CALLS) > 0 ? D(PSP_PERF_OVERLAY_US) / D(PSP_PERF_OVERLAY_CALLS) : 0.0, D(PSP_PERF_OVERLAY_US) / 1000.0,
              GA(PSP_GPU_UPLOAD), GM(PSP_GPU_UPLOAD), GA(PSP_GPU_BATCH), GM(PSP_GPU_BATCH), GA(PSP_GPU_PUBLISH), GM(PSP_GPU_PUBLISH),
              GA(PSP_GPU_BLIT), GM(PSP_GPU_BLIT), GA(PSP_GPU_OVERLAY), GM(PSP_GPU_OVERLAY),
              D(PSP_PERF_HFPS_EXTRAS), D(PSP_PERF_HFPS_EXTRAS) > 0 ? D(PSP_PERF_HFPS_US) / D(PSP_PERF_HFPS_EXTRAS) / 1000.0 : 0.0,

@@ -3917,8 +3917,15 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     if (vert_count == 0) return;
 
     /* Grow the dirty rect by the vertices actually emitted, clamped to the
-     * scissor. */
+     * scissor; also check if UVs stay within [0, tex_w/h] so >1x bilinear
+     * sampling never wraps opposite texture edges into sub-pixel borders. */
+    int in_u = st->tex_enable && !st->clear && st->tex_w > 0;
+    int in_v = st->tex_enable && !st->clear && st->tex_h > 0;
+    const float max_u = (float)st->tex_w * g_uv_scale;
+    const float max_v = (float)st->tex_h * g_uv_scale;
     for (uint32_t i = first_vert; i < g_vbo_count; i++) {
+        if (in_u && (g_vbo_ptr[i].u < 0.0f || g_vbo_ptr[i].u > max_u)) in_u = 0;
+        if (in_v && (g_vbo_ptr[i].v < 0.0f || g_vbo_ptr[i].v > max_v)) in_v = 0;
         int x = (int)g_vbo_ptr[i].x, y = (int)g_vbo_ptr[i].y;
         if (x < sx0) x = sx0;
         if (x > sx1) x = sx1;
@@ -3933,10 +3940,12 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     float blend_const[4];
     uint64_t pipe_key = make_pipe_key(st, blend_const);
 
+    const int clamp_u = st->tex_clamp_u || (g_scale > 1 && tex_bilinear(st) && in_u);
+    const int clamp_v = st->tex_clamp_v || (g_scale > 1 && tex_bilinear(st) && in_v);
     uint32_t flags = (st->clear ? 1u : 0u) |
                      (st->tex_enable ? 2u : 0u) |
-                     (st->tex_clamp_u ? 4u : 0u) |
-                     (st->tex_clamp_v ? 8u : 0u) |
+                     (clamp_u ? 4u : 0u) |
+                     (clamp_v ? 8u : 0u) |
                      ((uint32_t)(st->tex_func & 7) << 4) |
                      (st->tex_alpha ? 128u : 0u) |
                      (st->tex_double ? 256u : 0u) |

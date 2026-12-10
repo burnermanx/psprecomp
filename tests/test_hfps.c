@@ -123,6 +123,23 @@ int main(void) {
     REQUIRE(cu[0].eff && cu[0].pfirst == 0 && !cu[1].eff && !cu[2].eff && !cu[3].eff);
     cu[3].ekey = cu[2].ekey = cu[1].ekey = cu[0].ekey;         /* four of a key now, one before: count differs, nothing matched */
     REQUIRE(hfps_effects(cu, 4, pu, 4, cv, pv) == 0);
+    /* HUD/combo digit bounce (3.0x speed, vy=5.045): stationary -> +20 jump -> -7/-6 up -> +5 settle -> 0 still must never become lane=1 */
+    hfps_motion fast = { 1, 5.045f, 199.f };
+    hfps_unit cb0[1] = { mk(77, 209, 39, 36, 44) };
+    hfps_unit cb1[1] = { mk(77, 209, 39, 36, 44) };
+    REQUIRE(hfps_plan(cb1, 1, cb0, 1, &fast, 0) == 0 && cb1[0].has_d && !cb1[0].lane);
+    hfps_unit cb2[1] = { mk(77, 209, 59, 36, 44) };
+    REQUIRE(hfps_plan(cb2, 1, cb1, 1, &fast, 0) == 0 && !cb2[0].lane);
+    hfps_unit cb3[1] = { mk(77, 209, 45, 36, 44) };
+    REQUIRE(hfps_plan(cb3, 1, cb2, 1, &fast, 0) == 0 && !cb3[0].lane);
+    hfps_unit cb4[1] = { mk(77, 209, 39, 36, 44) };
+    REQUIRE(hfps_plan(cb4, 1, cb3, 1, &fast, 0) == 0 && !cb4[0].lane);
+    hfps_unit cb5[1] = { mk(77, 209, 44, 36, 44) };
+    REQUIRE(hfps_plan(cb5, 1, cb4, 1, &fast, 0) == 0 && !cb5[0].lane);
+    hfps_unit cb6[1] = { mk(77, 209, 41, 36, 44) };
+    REQUIRE(hfps_plan(cb6, 1, cb5, 1, &fast, 0) == 0 && !cb6[0].lane);
+    hfps_unit cb7[1] = { mk(77, 209, 41, 36, 44) };
+    REQUIRE(hfps_plan(cb7, 1, cb6, 1, &fast, 0) == 0 && !cb7[0].lane);
     puts("hfps: ok");
     return 0;
 }

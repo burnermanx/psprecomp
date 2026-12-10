@@ -84,11 +84,12 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
         const hfps_unit *p = &prev[best];
         u->dx = bdx; u->dy = bdy; u->has_d = 1;
         if (absf(bdx) < 0.02f && absf(bdy) < 0.02f) continue;       /* still */
-        if (lane_on && absf(bdx) <= 0.6f && absf(bdy - mo->vy) <= LANE_TOL && absf(bdy - mo->vy) < absf(bdy)) {
+        const int prev_up_or_still = p->has_d && (p->dy < -0.5f || (!p->lane && absf(p->dy) < 0.5f));
+        if (lane_on && absf(bdx) <= 0.6f && !prev_up_or_still && absf(bdy - mo->vy) <= LANE_TOL && absf(bdy - mo->vy) < absf(bdy)) {
             u->sy = mo->vy; u->lane = 1; moved++;
             continue;
         }
-        if (!off && lane_on && absf(bdx) <= 0.6f && bdy > 1.5f * mo->vy) {
+        if (!off && lane_on && absf(bdx) <= 0.6f && !prev_up_or_still && bdy > 1.5f * mo->vy) {
             /* the guest skipped frames (loaded machine): the note moved by 2 to 4 vblanks since the journal before; it still moves vy per vblank */
             const float k = floorf(bdy / mo->vy + 0.5f);
             if (k >= 2.f && k <= 4.f && absf(bdy - k * mo->vy) <= LANE_TOL) { u->sy = mo->vy; u->lane = 1; moved++; continue; }
@@ -190,13 +191,15 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
     if (moved == 0 && lane_on) {
         int frozen_lane = 0;
         for (int i = 0; i < ncur; i++) {
-            if (match_prev[i] >= 0 && prev[match_prev[i]].lane) frozen_lane++;
+            if (match_prev[i] >= 0 && prev[match_prev[i]].lane &&
+                cur[i].has_d && absf(cur[i].dx) < 0.02f && absf(cur[i].dy) < 0.02f)
+                frozen_lane++;
         }
         if (frozen_lane > 0) {
             for (int i = 0; i < ncur; i++) {
                 if (match_prev[i] < 0) continue;
                 const hfps_unit *p = &prev[match_prev[i]];
-                if (!p->lane) continue;
+                if (!p->lane || !cur[i].has_d || absf(cur[i].dx) >= 0.02f || absf(cur[i].dy) >= 0.02f) continue;
                 cur[i].sy = mo->vy;
                 cur[i].lane = 1;
                 cur[i].grow = p->grow;

@@ -71,6 +71,11 @@ int main(void) {
         p2[0].skey = c2[0].skey = 8;
         REQUIRE(hfps_plan(c2, 1, p2, 1, &lane, 0) == 1 && c2[0].grow == 3 && fabsf(c2[0].capy - 207.f) < 1e-4f);
         REQUIRE(fabsf(hfps_vtx_dy(&c2[0], 1.f, 105.f, 3.587f) - 3.587f) < 1e-4f && fabsf(hfps_vtx_dy(&c2[0], 1.f, 205.f, 3.587f) - 2.f) < 1e-4f);
+        /* key beam below the bottom clamp (y1=220 > clamp_y=207) shrinking 10 px/vb at high vy must not be classified as grow */
+        const hfps_motion fast_lane = { .active = 1, .vy = 8.0f, .line_y = 199.f };
+        hfps_unit kp[1] = { mk(58, 174, 0.f, 33, 220.f) }, kc[1] = { mk(59, 174, 10.f, 33, 210.f) };
+        kp[0].skey = kc[0].skey = 11;
+        REQUIRE(hfps_plan(kc, 1, kp, 1, &fast_lane, 0) == 0 && !kc[0].grow && !kc[0].lane && kc[0].sy == 0.f);
     }
     /* round 0.3.1-b: the bar line is alone of its texture on the lane: a frame later (or ten) a new one entering at the top, even still clipped
      * (y1 < 0), moves with the lane at once; another width or height with the same texture (a HUD piece) does not */

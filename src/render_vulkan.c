@@ -1860,7 +1860,7 @@ static double bga_now_ms(void) {
 static int bga_candidate(const psp_draw_state *st) {
     return psp_render_bga_smooth && st->tex_enable && st->tex_fmt == PSP_TPSM_8888 &&
            !st->tex_swizzle && st->tex_w == 512 && st->tex_h == 512 &&
-           (st->tex_addr & PSP_ADDR_MASK) >= PSP_VRAM_BASE && psp_scene_now() == 3;
+           (st->tex_addr & PSP_ADDR_MASK) >= PSP_VRAM_BASE && psp_scene_is_gameplay();
 }
 
 static void bga_avg(uint32_t *d, const uint32_t *a, const uint32_t *b, size_t n) {

@@ -514,9 +514,13 @@ void psp_set_scene_source(uint32_t addr) { g_scene_addr = addr; }
  * its address moves with whatever was allocated before it (a data update with
  * a bigger resident package shifts it). The fixed address stays the fallback
  * until the pointer is set. */
+static uint32_t g_scene_gameplay_id = 3u;
+
 void psp_set_scene_source_ptr(uint32_t ptr_addr, uint32_t off, uint32_t fallback) {
     g_scene_ptr = ptr_addr; g_scene_off = off; g_scene_addr = fallback;
 }
+
+void psp_set_scene_gameplay_id(uint32_t id) { g_scene_gameplay_id = id; }
 
 uint32_t psp_scene_now(void) {
     uint32_t a = g_scene_addr;
@@ -526,6 +530,8 @@ uint32_t psp_scene_now(void) {
     }
     return a ? psp_read32(a) : 0;
 }
+
+int psp_scene_is_gameplay(void) { return psp_scene_now() == g_scene_gameplay_id; }
 
 void psp_misc_reset(void) {
     /* The interrupt mask is per thread and lives in the scheduler; a reset

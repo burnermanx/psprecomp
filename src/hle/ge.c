@@ -593,7 +593,7 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
     /* The gameplay lane (scene 3) is drawn with fractional positions: keep
      * them, snapped to the GE's 1/16 pixel so float noise (169.9992) stays
      * on its pixel. Only above 1x does a backend look at them. */
-    if (psp_render_subpixel && psp_render_scale > 1 && psp_scene_now() == 3) {
+    if (psp_render_subpixel && psp_render_scale > 1 && psp_scene_is_gameplay()) {
         out->fx = floorf(sx * 16.0f + 0.5f) / 16.0f;
         out->fy = floorf(sy * 16.0f + 0.5f) / 16.0f;
     }

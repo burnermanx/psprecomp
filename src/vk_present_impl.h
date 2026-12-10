@@ -107,6 +107,9 @@ static int              g_pw_ok;              /* VK_KHR_present_wait is on (EMOT
 static uint64_t         g_pw_sent;            /* the last present id given */
 static int              g_pw_started;
 static pthread_mutex_t  g_pw_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t  g_pw_wait_m = PTHREAD_MUTEX_INITIALIZER;
+static int              g_pw_retiring;        /* 1 while dp_free_swapchain tears down g_dp_sc */
+static uint64_t         g_dp_sc_gen;          /* bumped on each swapchain teardown */
 static uint64_t         g_pw_k, g_pw_s;       /* the newest present the screen is known to have shown, and when (dp_us) */
 static double           g_pw_period = 0.0;    /* the screen's period in us, from the gaps between shown presents (0: not yet) */
 static int              g_hfps_phase_acq;     /* EMOTIONALSENSE_HFPS_PHASE=acquire: the pre-42e phase (acquire + one refresh), for comparison */
@@ -137,12 +140,32 @@ static double g_phs_T; static uint64_t g_phs_at; static int g_phs_ok;     /* the
 static void *dp_pw_thread(void *arg) {
     (void)arg;
     PFN_vkWaitForPresentKHR wait = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(g_dev, "vkWaitForPresentKHR");
-    uint64_t id = 1, last = 0;
+    uint64_t id = 1, last = 0, last_gen = 0;
     int stuck = 0;
     while (wait) {
+        if (__atomic_load_n(&g_pw_retiring, __ATOMIC_ACQUIRE)) {
+            struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); continue;
+        }
+        pthread_mutex_lock(&g_pw_wait_m);
+        if (!__atomic_load_n(&g_direct_live, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&g_pw_wait_m);
+            break;
+        }
+        const uint64_t gen = __atomic_load_n(&g_dp_sc_gen, __ATOMIC_ACQUIRE);
+        if (gen != last_gen) {
+            last_gen = gen;
+            id = __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE) + 1;
+            last = 0; stuck = 0;
+        }
         const VkSwapchainKHR sc = g_dp_sc;
-        if (!sc || id > __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE)) { struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); continue; }
-        const int r = wait(g_dev, sc, id, 100000000ull);
+        if (!sc || __atomic_load_n(&g_pw_retiring, __ATOMIC_ACQUIRE) ||
+            id > __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&g_pw_wait_m);
+            struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); continue;
+        }
+        const int r = wait(g_dev, sc, id, 20000000ull);
+        pthread_mutex_unlock(&g_pw_wait_m);
+        if (__atomic_load_n(&g_pw_retiring, __ATOMIC_ACQUIRE)) continue;
         if (r == VK_SUCCESS) { const uint64_t t = dp_us();
             pthread_mutex_lock(&g_pw_m);
             if (g_pw_k == id - 1 && g_pw_s) { const double gap = (double)(t - g_pw_s), nom = 1e6 / (g_xj_hz > 0 ? g_xj_hz : 60);
@@ -152,7 +175,7 @@ static void *dp_pw_thread(void *arg) {
             if (g_phl) fprintf(g_phl, "S %llu %llu\n", (unsigned long long)id, (unsigned long long)t);
             if (last) psp_perf_shown_gap(t - last);
             last = t; id++; stuck = 0; }
-        else if (r == 2 /* VK_TIMEOUT */ && ++stuck < 5) continue;
+        else if (r == 2 /* VK_TIMEOUT */ && ++stuck < 25) continue;
         else { id = __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE) + 1; last = 0; stuck = 0; }   /* a new swapchain, or a present that never came */
     }
     return NULL;
@@ -463,6 +486,8 @@ static void dp_scr_blit(VkCommandBuffer cb, VkImage src, int sw, int sh, int i, 
 }
 
 static void dp_free_swapchain(int drop_surface) {
+    __atomic_store_n(&g_pw_retiring, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_pw_wait_m);
     if (g_dp_sc || g_dp_nimg) dp_idle();
     dp_free_scratch();
     for (uint32_t i = 0; i < g_dp_nimg; i++) {
@@ -477,6 +502,12 @@ static void dp_free_swapchain(int drop_surface) {
         if (g_dp_acq[i]) { vkDestroySemaphore(g_dev, g_dp_acq[i], NULL); g_dp_acq[i] = NULL; }
     if (g_dp_sc) { vkDestroySwapchainKHR(g_dev, g_dp_sc, NULL); g_dp_sc = NULL; }
     if (drop_surface && g_dp_surf) { vkDestroySurfaceKHR(g_inst, g_dp_surf, NULL); g_dp_surf = NULL; }
+    pthread_mutex_lock(&g_pw_m);
+    g_pw_k = 0; g_pw_s = 0; g_pw_period = 0.0;
+    pthread_mutex_unlock(&g_pw_m);
+    __atomic_fetch_add(&g_dp_sc_gen, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pw_retiring, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_pw_wait_m);
 }
 
 static const char *dp_mode_name(int m) {

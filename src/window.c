@@ -1462,7 +1462,7 @@ static int window_main(void *arg) {
                     if (!ev.key.repeat && !atomic_load(&g_cap_sc)) { atomic_store(&g_cap_sc, (int)ev.key.keysym.scancode); g_cap_held = (int)ev.key.keysym.scancode; }
                 } else if (ev.key.keysym.sym == SDLK_ESCAPE) {
                     if (!ev.key.repeat) atomic_fetch_add(&g_esc, 1);
-                } else if (ev.key.keysym.sym == SDLK_F11) {
+                } else if (ev.key.keysym.sym == SDLK_F11 && !ev.key.repeat) {
                     toggle_fullscreen(win);
                 } else if ((ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER) &&
                            (ev.key.keysym.mod & KMOD_ALT) && !ev.key.repeat) {

@@ -81,6 +81,10 @@ int main(void) {
         hfps_unit kp[1] = { mk(58, 174, 0.f, 33, 220.f) }, kc[1] = { mk(59, 174, 10.f, 33, 210.f) };
         kp[0].skey = kc[0].skey = 11;
         REQUIRE(hfps_plan(kc, 1, kp, 1, &fast_lane, 0) == 0 && !kc[0].grow && !kc[0].lane && kc[0].sy == 0.f);
+        /* guest-repeated frame on active lane (dy==0 while prev had lane=1): carry forward lane=1 so extra never snaps back */
+        hfps_unit rp[1] = { mk(60, 174, 29.062f, 33, 9.f) }, rc[1] = { mk(60, 174, 29.062f, 33, 9.f) };
+        rp[0].lane = 1; rp[0].sy = ce_lane.vy;
+        REQUIRE(hfps_plan(rc, 1, rp, 1, &ce_lane, 0) == 1 && rc[0].lane && fabsf(rc[0].sy - ce_lane.vy) < 1e-4f);
     }
     /* round 0.3.1-b: the bar line is alone of its texture on the lane: a frame later (or ten) a new one entering at the top, even still clipped
      * (y1 < 0), moves with the lane at once; another width or height with the same texture (a HUD piece) does not */

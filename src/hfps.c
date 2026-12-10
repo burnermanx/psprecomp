@@ -27,11 +27,11 @@ static float absf(float a) { return a < 0 ? -a : a; }
 
 int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const hfps_motion *mo, int generic) {
     /* shortcut: fixed scratch, one planner at a time (the guest thread, under the journal lock) */
-    static int16_t head[HASH_SIZE], next[MAX_UNITS];
+    static int16_t head[HASH_SIZE], next[MAX_UNITS], match_prev[MAX_UNITS];
     static uint8_t claimed[MAX_UNITS], done[MAX_UNITS];
-    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; cur[i].grow = 0; cur[i].capy = 0; }
+    for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; cur[i].grow = 0; cur[i].capy = 0; match_prev[i] = -1; }
     const int lane_on = mo && mo->active && mo->vy > 0.05f;
-    if (!prev || nprev <= 0 || (!lane_on && !generic)) return 0;
+    if (!prev || nprev <= 0 || ncur <= 0 || (!lane_on && !generic)) return 0;
     if (nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
     for (int i = 0; i < HASH_SIZE; i++) head[i] = -1;
     for (int i = 0; i < nprev; i++) {
@@ -80,6 +80,7 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
         if (best < 0) { if (sweep == 2) unmatched++; continue; }
         done[i] = 1;
         claimed[best] = 1;
+        match_prev[i] = (int16_t)best;
         const hfps_unit *p = &prev[best];
         u->dx = bdx; u->dy = bdy; u->has_d = 1;
         if (absf(bdx) < 0.02f && absf(bdy) < 0.02f) continue;       /* still */
@@ -184,6 +185,24 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
             }
             if (k == 32) k = old;
             sig[k].skey = u->skey; sig[k].x0 = u->x0; sig[k].x1 = u->x1; sig[k].h = u->y1 - u->y0; sig[k].age = tick;
+        }
+    }
+    if (moved == 0 && lane_on) {
+        int frozen_lane = 0;
+        for (int i = 0; i < ncur; i++) {
+            if (match_prev[i] >= 0 && prev[match_prev[i]].lane) frozen_lane++;
+        }
+        if (frozen_lane > 0) {
+            for (int i = 0; i < ncur; i++) {
+                if (match_prev[i] < 0) continue;
+                const hfps_unit *p = &prev[match_prev[i]];
+                if (!p->lane) continue;
+                cur[i].sy = mo->vy;
+                cur[i].lane = 1;
+                cur[i].grow = p->grow;
+                cur[i].capy = p->capy;
+                moved++;
+            }
         }
     }
     return moved;

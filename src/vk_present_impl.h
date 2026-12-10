@@ -407,8 +407,20 @@ static void xj_publish(uint64_t vb) {
         }
     }
     if (psp_perf_on && r->nfx) { psp_perf_add(PSP_PERF_HFPS_FX_UNITS, (uint64_t)r->nfx); psp_perf_count(PSP_PERF_HFPS_FX_FRAMES); }
-    r->t_pub_us = dp_us();
-    r->vb = vb;
+    int repeated_lane = r->nmov > 0 && prev_ok && p->nmov > 0 && r->mo.active && p->mo.active && vb > p->vb && vb - p->vb <= 2;
+    if (repeated_lane) {
+        for (int i = 0; i < r->nu; i++) {
+            const hfps_unit *u = &r->u[i];
+            if (u->lane && u->has_d && fabsf(u->dy) > 0.02f) { repeated_lane = 0; break; }
+        }
+    }
+    if (repeated_lane) {
+        r->t_pub_us = p->t_pub_us;
+        r->vb = p->vb;
+    } else {
+        r->t_pub_us = dp_us();
+        r->vb = vb;
+    }
     if (g_xj_log && (r->nmov || r->nfx || g_xj_log_all)) {
         fprintf(g_xj_log, "F %llu %d %.4f %.2f %d\n", (unsigned long long)vb, r->nmov, (double)r->mo.vy, (double)r->mo.line_y, r->nfx);
         for (int i = 0; i < r->nu; i++) {

@@ -217,6 +217,28 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
     }
 }
 
+static int audio_buf_ms_cfg(void) {
+    const char *e = getenv("EMOTIONALSENSE_AUDIO_BUF_MS");
+    if (!e || !*e || !strcmp(e, "auto")) {
+#ifdef __ANDROID__
+        return 40;
+#else
+        return 32;
+#endif
+    }
+    if (!strcmp(e, "low")) return 16;
+    if (!strcmp(e, "normal")) return 32;
+    if (!strcmp(e, "high")) return 40;
+    int v = atoi(e);
+    return v > 0 ? v : 32;
+}
+
+static uint16_t audio_want_samples(int buf_ms) {
+    if (buf_ms <= 16) return 256;
+    if (buf_ms <= 32) return 512;
+    return 1024;
+}
+
 static int audio_open(void) {
     pthread_mutex_lock(&g_lock);
     if (g_dev_state == 0) {
@@ -224,11 +246,12 @@ static int audio_open(void) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
             psp_log("psprecomp: SDL_InitSubSystem(AUDIO) failed (%s)\n", SDL_GetError());
         } else {
+            int buf_ms = audio_buf_ms_cfg();
             SDL_AudioSpec want = {
                 .freq = AUDIO_OUT_FREQ,
                 .format = AUDIO_OUT_FMT,
                 .channels = AUDIO_OUT_CH,
-                .samples = 1024,
+                .samples = audio_want_samples(buf_ms),
                 .callback = audio_callback,
             };
             SDL_AudioSpec got = { 0 };
@@ -415,14 +438,16 @@ void psp_audio_output(int channel, int leftvol, int rightvol,
      * 46 ms), plus the device period, measured jitter and margin. */
     if (!g_target) {
         const char *e = getenv("EMOTIONALSENSE_AUDIO_LATENCY_MS");
-        int ms = e ? atoi(e) : 40;
+        int ms = e ? atoi(e) : audio_buf_ms_cfg();
         uint32_t cfg = ms > 0 ? (uint32_t)ms * AUDIO_OUT_FREQ / 1000 : 0;
-        uint32_t base = (uint32_t)g_dev_samples + JITTER_SAMPLES + MARGIN_SAMPLES;
+        uint32_t base = (uint32_t)g_dev_samples + JITTER_SAMPLES + (ms < 20 ? 0u : (uint32_t)MARGIN_SAMPLES);
         g_target = base > cfg ? base : cfg;
         psp_perf_note("audio: prefill target %u frames (%.1f ms): option %d ms, device %d frames\n", g_target,
                       g_target * 1000.0 / AUDIO_OUT_FREQ, ms, g_dev_samples);
     }
-    uint32_t floor = r->block + JITTER_SAMPLES + MARGIN_SAMPLES;
+    uint32_t blk_cap = r->block > (uint32_t)g_dev_samples * 2u ? (uint32_t)g_dev_samples * 2u : r->block;
+    int ms_opt = audio_buf_ms_cfg();
+    uint32_t floor = blk_cap + JITTER_SAMPLES + (ms_opt < 20 ? 0u : (uint32_t)MARGIN_SAMPLES);
     if (floor > g_target) {
         g_target = floor;
         for (int c = 0; c < AUDIO_CHANNELS; c++) {

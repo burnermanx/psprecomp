@@ -71,7 +71,12 @@ int main(void) {
         p2[0].skey = c2[0].skey = 8;
         REQUIRE(hfps_plan(c2, 1, p2, 1, &lane, 0) == 1 && c2[0].grow == 3 && fabsf(c2[0].capy - 207.f) < 1e-4f);
         REQUIRE(fabsf(hfps_vtx_dy(&c2[0], 1.f, 105.f, 3.587f) - 3.587f) < 1e-4f && fabsf(hfps_vtx_dy(&c2[0], 1.f, 205.f, 3.587f) - 2.f) < 1e-4f);
-        /* key beam below the bottom clamp (y1=220 > clamp_y=207) shrinking 10 px/vb at high vy must not be classified as grow */
+        /* CE-KR hold-note body clamped at y1=215.5 (above bottom cap 215.5..220) must still match grow == 1 */
+        const hfps_motion ce_lane = { .active = 1, .vy = 2.002f, .line_y = 199.f };
+        hfps_unit hp[1] = { mk(58, 273, 93.688f, 32, 121.812f) }, hc[1] = { mk(59, 273, 95.688f, 32, 119.812f) };
+        hp[0].skey = hc[0].skey = 12;
+        REQUIRE(hfps_plan(hc, 1, hp, 1, &ce_lane, 0) == 1 && hc[0].grow == 1 && hc[0].lane);
+        /* key beam below the bottom clamp (y1=220 > line_y+18) shrinking 10 px/vb at high vy must not be classified as grow */
         const hfps_motion fast_lane = { .active = 1, .vy = 8.0f, .line_y = 199.f };
         hfps_unit kp[1] = { mk(58, 174, 0.f, 33, 220.f) }, kc[1] = { mk(59, 174, 10.f, 33, 210.f) };
         kp[0].skey = kc[0].skey = 11;

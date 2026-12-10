@@ -126,7 +126,7 @@ int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const 
                 int g = 0; float e = 0;
                 /* a body that has just grown to span the lane (top at 0, bottom on the clamp): nothing of it moves until its tail comes in */
                 if (!v31_off && absf(d0) <= 0.05f && u->y0 <= 0.05f && absf(u->y1 - clamp_y) <= 0.05f && d1 >= -0.05f && d1 <= mo->vy + LANE_TOL) { g = 4; e = 0.f; }
-                else if (absf(d1) <= 0.05f && (v31_off || absf(u->y1 - clamp_y) <= 0.05f) && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }
+                else if (absf(d1) <= 0.05f && (v31_off || u->y1 <= mo->line_y + 18.0f) && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }
                 else if (absf(d0) <= 0.05f && absf(d1 - mo->vy) <= LANE_TOL && d1 > 0.5f * mo->vy) { g = 2; e = absf(d1 - mo->vy); }
                 /* the frame a body reaches the bottom clamp: its bottom edge got there (by up to a full step), its top edge moved by one */
                 else if (!v31_off && absf(u->y1 - clamp_y) <= 0.05f && d1 >= -0.05f && d1 <= mo->vy + LANE_TOL && absf(d0 - mo->vy) <= LANE_TOL && d0 > 0.5f * mo->vy) { g = 1; e = absf(d0 - mo->vy); }

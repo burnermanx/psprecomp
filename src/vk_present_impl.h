@@ -423,7 +423,7 @@ static void xj_publish(uint64_t vb) {
         fflush(g_xj_log);
     }
     __atomic_store_n(&g_xj_pub_id, r->id, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_xj_ready, (r->nmov > 0 || r->nfx > 0) && !r->overflow, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xj_ready, (r->nmov > 0 || r->nfx > 0 || r->mo.active) && !r->overflow, __ATOMIC_RELEASE);
     g_xj_pubs++;
     g_xj_r ^= 1;
     xj_t *n = &g_xj[g_xj_r];

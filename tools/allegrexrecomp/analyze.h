@@ -88,6 +88,7 @@ typedef struct {
     const uint8_t *image;
     uint32_t       image_base;
     uint32_t       image_size;
+    int            image_relocated;   /* image is a PRX relocated by --base */
 
     /* Output */
     a_func   *funcs;

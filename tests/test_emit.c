@@ -327,6 +327,54 @@ static void check_call_ends_body(void) {
     }
 }
 
+/* A linking indirect transfer returns after its slot, including when that
+ * address is another body's entry or an interior ownership gap. A plain jr
+ * does not. Keep the check inside the source body so a later call cannot
+ * satisfy it. Ownership is hand-built to avoid discovery-order dependence. */
+static void check_jalr_body_continuation(void) {
+    for (int gap = 0; gap != 2; gap++) {
+        for (int transfer = 0; transfer != 3; transfer++) {
+            uint32_t code[] = {
+                0x03200008u, 0x24E70001u, /* jr/jalr t9; addiu a3,a3,1 */
+                0x24C60001u, 0x03E00008u, 0,
+                0x03E00008u, 0,
+            };
+            if (transfer == 1) code[0] = 0x0320F809u; /* jalr ra,t9 */
+            if (transfer == 2) code[0] = 0x03200009u; /* jalr zero,t9 */
+            uint32_t owners[] = { BASE, BASE, BASE + 8u, BASE + 8u,
+                                  BASE + 8u, BASE, BASE };
+            if (!gap) owners[5] = owners[6] = A_NO_OWNER;
+            a_func funcs[2];
+            memset(funcs, 0, sizeof funcs);
+            funcs[0].addr = funcs[0].start = BASE;
+            funcs[0].end = BASE + (gap ? 28u : 8u);
+            funcs[0].insns = gap ? 4 : 2;
+            funcs[1].addr = funcs[1].start = BASE + 8u;
+            funcs[1].end = BASE + 20u;
+            funcs[1].insns = 3;
+            funcs[1].has_return = 1;
+            a_analysis an;
+            hand_built(&an, owners, 7, funcs, 2, code);
+            char prefix[64];
+            snprintf(prefix, sizeof prefix, "t_indirect_cont_%d_%d", gap, transfer);
+            char *src = emit_case(&an, prefix);
+            CHECK(src != NULL, "%s: generated unit is readable", prefix);
+            if (src) {
+                char *body = strstr(src, "static void psp_body_08804000(");
+                char *end = body ? strstr(body, "void psp_func_08804000(void)") : NULL;
+                char *next = body ? strstr(body, "psp_func_08804008();") : NULL;
+                CHECK(body && end, "%s: source body is bounded", prefix);
+                CHECK(transfer == 1 ? (next && end && next < end) : (!next || (end && next > end)),
+                      "%s: only a linking jalr continues after its slot", prefix);
+                if (end) *end = '\0';
+                CHECK(body && count_of(body, "r_a3 = r_a3 + 1;") == 1,
+                      "%s: the owned delay slot is emitted once", prefix);
+                free(src);
+            }
+        }
+    }
+}
+
 static void check_slot_of_another_body(void) {
     /* Case one: a conditional branch whose delay slot is another body's first
      * instruction. On the previous behaviour this body ended in a silent
@@ -403,7 +451,7 @@ static void check_slot_of_another_body(void) {
             int n = count_of(src, "r_v0 = r_zero + 76;");
             CHECK(n == 1, "the delay slot is emitted exactly once, got %d", n);
             const char *slot = strstr(src, "r_v0 = r_zero + 76;");
-            const char *call = strstr(src, "psp_dispatch(0x00804010u);");
+            const char *call = strstr(src, "psp_call_guest_addr(0x00804010u, ");
             CHECK(slot && call && slot < call,
                   "and before the call, which is when the hardware runs it");
             CHECK(strstr(src, "falls into 0x08804004") == NULL,
@@ -655,6 +703,9 @@ static char *emit_synthetic(const char *prefix, const uint32_t *words, size_t nw
     o.outdir = ".";
     o.prefix = prefix;
     o.module = "synthetic";
+    o.imports = NULL;
+    o.nimports = 0;
+    o.hints = NULL;
     int rc = a_emit(&an, &o);
     a_analysis_free(&an);
     if (rc != 0) {
@@ -768,16 +819,20 @@ static const uint32_t JR_SLOT_WRITES_TARGET[] = {
  *  08804004  addiu $t5,$t5,8     <- delay slot: the call uses the old $t5
  *  08804008  jalr  $t0, $t1      links $t0, not $ra
  *  0880400C  nop
- *  08804010  jr    $ra
+ *  08804010  jalr  $zero, $t6    no link register
  *  08804014  nop
+ *  08804018  jr    $ra
+ *  0880401C  nop
  */
 static const uint32_t JALR_CASES[] = {
     0x01A0F809u,   /* 08804000  jalr  $t5        */
     0x25AD0008u,   /* 08804004  addiu $t5,$t5,8  */
     0x01204009u,   /* 08804008  jalr  $t0, $t1   */
     0x00000000u,   /* 0880400C  nop              */
-    0x03E00008u,   /* 08804010  jr    $ra        */
+    (14u << 21) | 9u, /* 08804010  jalr $zero,$t6 */
     0x00000000u,   /* 08804014  nop              */
+    0x03E00008u,   /* 08804018  jr    $ra        */
+    0x00000000u,   /* 0880401C  nop              */
 };
 
 /* `capture` must appear, and before `slot`, which must appear before `use`. */
@@ -792,6 +847,16 @@ static void expect_order(const char *src, const char *capture, const char *slot,
     }
 }
 
+/* Do not let a later transfer satisfy an earlier call's ordering assertion. */
+static void expect_order_before(const char *src, const char *capture, const char *slot,
+                                const char *use, const char *boundary, const char *why) {
+    const char *c = strstr(src, capture);
+    const char *end = c ? strstr(c, boundary) : NULL;
+    const char *s = c ? strstr(c, slot) : NULL;
+    const char *u = s ? strstr(s, use) : NULL;
+    CHECK(end && s && u && s < end && u < end, "%s", why);
+}
+
 static void check_indirect_target_before_slot(void) {
     uint32_t seed = BASE;
     char *src = emit_synthetic("t_jr_slot", JR_SLOT_WRITES_TARGET, 2, &seed, 1, NULL);
@@ -803,10 +868,19 @@ static void check_indirect_target_before_slot(void) {
         free(src);
     }
 
-    src = emit_synthetic("t_jalr", JALR_CASES, 6, &seed, 1, NULL);
+    src = emit_synthetic("t_jalr", JALR_CASES,
+                         (uint32_t)(sizeof JALR_CASES / sizeof JALR_CASES[0]), &seed, 1, NULL);
     if (src) {
-        expect_order(src, "uint32_t _t = r_t5;", "r_t5 = r_t5 + 8;", "psp_dispatch(_t);",
-                     "jalr captures its target before the delay slot advances it");
+        expect_order_before(src, "uint32_t _t = r_t5;", "r_t5 = r_t5 + 8;",
+                            "psp_call_guest_addr(_t, 0x08804008u);", "L_08804008:",
+                            "jalr captures its target before the slot and uses that call's helper");
+        expect_order_before(src, "uint32_t _t = r_t1;", "r_t0 = 0x08804010u;",
+                            "psp_call_guest_addr(_t, 0x08804010u);", "L_08804010:",
+                            "non-RA jalr uses its own helper and return site");
+        expect_order_before(src, "uint32_t _t = r_t6;", "/* 08804014",
+                            "psp_call_guest_addr(_t, 0x00000000u);", "L_08804018:",
+                            "zero-link jalr preserves the existing zero return-site sentinel");
+        expect_absent(src, "r_zero =", "zero-link jalr does not assign the zero register");
         expect_absent(src, "psp_dispatch(r_t5);",
                       "jalr does not read $t5 after the delay slot wrote it");
         expect_contains(src, "r_ra = 0x08804008u;", "jalr $t5 links $ra");
@@ -893,8 +967,8 @@ static void check_jr_ra_continuation(void) {
     char *src = emit_synthetic("t_jr_ra_cont", JR_RA_CONTINUATION, 16, &seed, 1, NULL);
     if (src) {
         expect_contains(src, "case 0x08804010u:", "the call's return site is a label");
-        expect_contains(src, "PSP_CALL_BEGIN(0x08804010u);",
-                        "the call records the return site it expects");
+        expect_contains(src, "psp_call_guest_fn(psp_func_08804038, 0x08804010u);",
+                        "the runtime owns the call's return-site frame");
         expect_contains(src, "if (psp_ra_is_jump(_t)) { psp_dispatch(_t); return; }",
                         "a jr $ra elsewhere is a jump, not a return");
         free(src);
@@ -923,7 +997,8 @@ static void check_link_branch_is_a_call(void) {
     char *src = emit_synthetic("t_bal", BAL_CALL, 7, &seed, 1, NULL);
     if (src) {
         expect_contains(src, "r_ra = 0x08804008u;", "bal links $ra");
-        expect_contains(src, "PSP_CALL_BEGIN(0x08804008u);", "bal calls, expecting to return after its slot");
+        expect_contains(src, "psp_call_guest_fn(psp_func_08804014, 0x08804008u);",
+                        "bal uses a runtime frame and returns after its slot");
         expect_absent(src, "08804014(); return;", "the taken path is not a tail transfer");
         expect_order(src, "PSP_CALL_END(0x08804008u);", "      } }", "r_v0 = r_zero + 1;",
                      "the code after the call follows it");
@@ -942,6 +1017,55 @@ static void check_link_branch_is_a_call(void) {
  * the slot of a `jr $ra`. The slot then belongs to its own body, and the
  * `jr $ra` was emitted without it, so every call leaked the 16-byte frame. */
 static const uint32_t JR_FOREIGN_SLOT[] = { 0x27BDFFF0u, 0x03E00008u, 0x27BD0010u };
+
+/* ---- a loop whose back edge is a `j` to the function's own entry -----------
+ *
+ * The target is a function entry, but it is this body's own: the jump is the
+ * loop's back edge, not a hand-over to another function. Lifted as a tail call
+ * (`psp_func_08804000(); return;`) it only stays flat if the compiler turns the
+ * call into a jump, which MSVC does not guarantee through the psp_func_ ->
+ * psp_body_ wrapper, so every iteration grows the host stack. Measured on DJMAX
+ * Portable (ULKS46050): a loop of this shape next to the score playback thread
+ * overflowed a 1 MiB thread stack about 90 seconds into a song; 472 such back
+ * edges in 461 functions.
+ *
+ *   08804000  addiu $a0,$a0,-1
+ *   08804004  beq   $a0,$zero,08804014
+ *   08804008  nop
+ *   0880400C  j     08804000           <- back edge to the body's own entry
+ *   08804010  nop
+ *   08804014  jr    $ra
+ *   08804018  nop
+ */
+static const uint32_t J_OWN_ENTRY_LOOP[] = {
+    0x2484FFFFu,   /* 08804000  addiu $a0,$a0,-1          */
+    0x10800003u,   /* 08804004  beq   $a0,$zero,08804014  */
+    0x00000000u,   /* 08804008  nop                       */
+    0x0A201000u,   /* 0880400C  j     08804000            */
+    0x00000000u,   /* 08804010  nop                       */
+    0x03E00008u,   /* 08804014  jr    $ra                 */
+    0x00000000u,   /* 08804018  nop                       */
+};
+
+static void check_jump_to_own_entry_is_a_loop(void) {
+    uint32_t seed = BASE;
+    int n = 0;
+    char *src = emit_synthetic("t_j_own_entry", J_OWN_ENTRY_LOOP, 7, &seed, 1, &n);
+    CHECK(n == 1, "the loop is one function, got %d", n);
+    if (!src) return;
+    expect_contains(src, "L_08804000:",
+                    "the body's own entry carries a label");
+    /* "goto L_08804000;" alone also matches the entry switch; the back edge
+     * is the goto right after the loop marker. No newline in the needle:
+     * output written on Windows is CRLF. */
+    const char *loop = strstr(src, "PSP_LOOP(0x08804000u);");
+    const char *back = loop ? strstr(loop, "goto L_08804000;") : NULL;
+    CHECK(loop && back && back - loop < 40,
+          "a `j` to the body's own entry is a loop back edge: a goto");
+    expect_absent(src, "psp_func_08804000();",
+                  "and not a call to itself");
+    free(src);
+}
 
 static void check_jump_runs_foreign_slot(void) {
     const uint32_t seeds[2] = { BASE, BASE + 8 };
@@ -1045,6 +1169,50 @@ static void check_extern(void) {
     free(alone);
 }
 
+/* ---- a safe point in every guest loop -------------------------------------
+ *
+ * A recompiled body is plain C, so nothing can interrupt it between calls into
+ * the runtime: a long guest loop with no HLE call in it holds the CPU even when
+ * a higher-priority thread's timer has expired, which the PSP would preempt at
+ * once. Every backward branch already carries PSP_LOOP(target); with
+ * -DPSPRECOMP_LOOP_HOOK the header routes it to psp_loop_hook(), a function the
+ * runtime defines, and without it the header leaves PSP_LOOP as it was.
+ */
+static const uint32_t COUNT_DOWN[] = {
+    0x2442FFFFu,   /* 08804000  addiu $v0,$v0,-1 */
+    0x1440FFFEu,   /* 08804004  bnez  $v0,0x08804000 -- backward */
+    0x00000000u,   /* 08804008  nop */
+    0x03E00008u,   /* 0880400C  jr    $ra */
+    0x00000000u,   /* 08804010  nop */
+};
+
+static void check_loop_hook(void) {
+    const uint32_t seed = BASE;
+    char *src = emit_synthetic("t_loop", COUNT_DOWN, 5, &seed, 1, NULL);
+    if (src) {
+        expect_contains(src, "PSP_LOOP(0x08804000u);",
+                        "a backward branch carries PSP_LOOP with its target");
+        free(src);
+    }
+    char *hdr = emit_case_header("t_loop");
+    CHECK(hdr != NULL, "loop hook: generated header is readable");
+    if (hdr) {
+        expect_contains(hdr, "#ifdef PSPRECOMP_LOOP_HOOK",
+                        "the hook is opt-in");
+        expect_contains(hdr, "void psp_loop_hook(uint32_t addr);",
+                        "the hook is declared for the runtime to define");
+        expect_contains(hdr, "#    define PSP_LOOP(a) psp_loop_hook(a)",
+                        "with the hook on, PSP_LOOP calls it");
+        expect_contains(hdr, "#    define PSP_LOOP(a) do { psp_trace_loop(a); psp_loop_hook(a); } while (0)",
+                        "a trace build keeps its loop record and calls the hook too");
+        const char *plain = strstr(hdr, "#  define PSP_LOOP(a)  do { if (__builtin_expect(psp_preempt_req, 0)) psp_preempt_point(); } while (0)");
+        const char *hook = strstr(hdr, "#ifdef PSPRECOMP_LOOP_HOOK");
+        CHECK(plain && hook && plain < hook,
+              "the default definition stays, and the hook block overrides it only when enabled");
+        free(hdr);
+    }
+}
+
 int main(void) {
     check_extern();
     uint8_t code[sizeof CODE];
@@ -1075,6 +1243,9 @@ int main(void) {
     o.outdir = ".";
     o.prefix = "t_emit";
     o.module = "synthetic";
+    o.imports = NULL;
+    o.nimports = 0;
+    o.hints = NULL;
     CHECK(a_emit(&an, &o) == 0, "emission succeeds");
 
     /* The corpus is split across units. A stale monolithic file from an older
@@ -1139,6 +1310,9 @@ int main(void) {
         expect_contains(hdr, "void psp_func_08804000(void);", "header declares the function");
         expect_contains(hdr, "void psp_recomp_register(void);", "header declares registration");
         expect_contains(hdr, "#define r_sp", "header defines register aliases");
+        expect_absent(hdr, "psp_frame _f", "generated bodies do not own escaping call frames");
+        expect_absent(hdr, "psp_cpu.frame =", "call scopes do not publish stack-local addresses");
+        expect_contains(hdr, "if (psp_cpu.unwind) return;", "call scopes propagate foreign unwinds");
         free(hdr);
     }
 
@@ -1213,6 +1387,9 @@ int main(void) {
     o2.outdir = ".";
     o2.prefix = "t_vfim";
     o2.module = "synthetic";
+    o2.imports = NULL;
+    o2.nimports = 0;
+    o2.hints = NULL;
     CHECK(a_emit(&an2, &o2) == 0, "vfim emission succeeds");
 
     char *vsrc = slurp("./t_vfim_funcs_000.c", NULL);
@@ -1269,6 +1446,7 @@ int main(void) {
     }
 
     check_fall_out();
+    check_jalr_body_continuation();
     check_slot_of_another_body();
     check_taken_path_runs_the_slot();
     check_terminal_transfer_stays_tail();
@@ -1279,6 +1457,8 @@ int main(void) {
     check_jump_runs_foreign_slot();
     check_slot_is_not_an_entry();
     check_call_ends_body();
+    check_jump_to_own_entry_is_a_loop();
+    check_loop_hook();
 
     if (failures) {
         printf("\n%d check(s) failed\n", failures);

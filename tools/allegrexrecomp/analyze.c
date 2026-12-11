@@ -544,8 +544,12 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds) {
      * The one exception is a delay slot: it is not an entry, because the
      * hardware runs it as part of the transfer before it and nothing can call
      * it. A constant that happens to equal a slot address is a false positive
-     * with real consequences -- see a_is_delay_slot. */
-    if (an->scan_calls) {
+     * with real consequences -- see a_is_delay_slot.
+     *
+     * Upstream (v0.6) skips the scan whenever an image is present; here only a PRX relocated at a chosen base skips it
+     * (its HI16/LO16 relocations already list every pair, and its unrelocated lui immediates are 0), because the
+     * EBOOT of the DJMAX games (ET_EXEC, not relocated) needs the scan to find its entries. */
+    if (an->scan_calls && !an->image_relocated) {
         uint32_t sbase = an->scan_size ? an->scan_base : an->base;
         uint32_t ssize = an->scan_size ? an->scan_size : an->size;
         for (uint32_t off = 0; off + 4 <= ssize; off += 4) {

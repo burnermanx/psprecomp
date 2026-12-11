@@ -22,6 +22,7 @@ typedef struct {
     FILE *out;
     const a_analysis *an;
     const a_func *func;
+    const a_hints *hints;  /* forced entries from the hints file, or NULL */
     uint8_t *is_label;     /* per word, within the current function */
     uint8_t *is_slot;      /* per word: consumed as a delay slot */
     uint32_t *entries;     /* interior labels that got a dispatch thunk */
@@ -97,9 +98,9 @@ static void comment(ectx *c, const a_insn *in) {
 }
 
 /* Emit a call to whatever lives at a static target. */
-static void emit_static_call(ectx *c, uint32_t target) {
+static void emit_static_call(ectx *c, uint32_t target, uint32_t return_site) {
     if (is_import(c->an, target)) {
-        fprintf(c->out, "    psp_import_%08X();\n", target);
+        fprintf(c->out, "    psp_call_guest_fn(psp_import_%08X, 0x%08Xu);\n", target, return_site);
     } else if (is_function(c->an, target)) {
         /* Check the stack across the call. A callee that consumes stack and
          * does not return it corrupts every callee-saved register its caller
@@ -107,12 +108,12 @@ static void emit_static_call(ectx *c, uint32_t target) {
          * at the call site catches it wherever the imbalance actually occurs --
          * including across split bodies, where no single body owns both halves
          * of a frame and a per-body check is blind. */
-        fprintf(c->out, "    { uint32_t _spc = r_sp; psp_func_%08X();"
-                        " PSP_SP_CALL(0x%08Xu, _spc, r_sp); }\n", target, target);
+        fprintf(c->out, "    { uint32_t _spc = r_sp; psp_call_guest_fn(psp_func_%08X, 0x%08Xu);"
+                        " PSP_SP_CALL(0x%08Xu, _spc, r_sp); }\n", target, return_site, target);
     } else {
         /* Discovery did not reach it. Going through the dispatch table means
          * the failure is named at run time instead of failing to link. */
-        fprintf(c->out, "    psp_dispatch(0x%08Xu);  /* not discovered */\n", target);
+        fprintf(c->out, "    psp_call_guest_addr(0x%08Xu, 0x%08Xu);  /* not discovered */\n", target, return_site);
     }
 }
 
@@ -640,6 +641,19 @@ static void mark_labels(ectx *c, const a_func *fn) {
     const a_analysis *an = c->an;
     const uint32_t owner = fn->addr;
 
+    /* Hints first: an address the game's own notes call an entry is a label
+     * before anything else looks at it. Discovery cannot see it -- a ladder of
+     * `b; move` pairs is reached by a computed jump, so nothing branches to a
+     * rung and no analysis reason exists to name one -- but the title's author
+     * knows, and this is where that knowledge enters. Marking it here rather
+     * than after the branch scan means the delay-slot pass below sees it too. */
+    if (c->hints) {
+        for (int i = 0; i < c->hints->nlabels; i++) {
+            uint32_t a = c->hints->labels[i];
+            if (owned_by(an, a, owner)) c->is_label[widx(an, a)] = 1;
+        }
+    }
+
     for (uint32_t a = fn->start; a < fn->end; a += 4) {
         if (!owned_by(an, a, owner)) continue;
         a_insn in;
@@ -647,7 +661,7 @@ static void mark_labels(ectx *c, const a_func *fn) {
         if (in.has_target && in.is_branch && owned_by(an, in.target, owner))
             c->is_label[widx(an, in.target)] = 1;
         if (in.is_jump && !in.is_indirect && in.has_target &&
-            owned_by(an, in.target, owner) && !is_function(an, in.target))
+            owned_by(an, in.target, owner))
             c->is_label[widx(an, in.target)] = 1;
         if (in.has_delay_slot && owned_by(an, a + 4, owner))
             c->is_slot[widx(an, a + 4)] = 1;
@@ -798,9 +812,10 @@ static void emit_function(ectx *c, const a_func *fn) {
         a_decode(fetch(an, a), a, &in);
 
         if (c->is_label[i]) fprintf(f, "L_%08X: PSP_MARK(0x%08Xu);\n", a, a);
-        /* A `jalr` is indirect but it is a call: it returns, so the body goes
-         * on past it (the epilogue after it is at fn->end). */
-        last_terminal = in.is_return || (in.is_indirect && !in.is_call) ||
+        /* Linking indirect calls resume after their slot. jalr $zero links
+         * nothing, even though the decoder marks every jalr as a call. */
+        last_terminal = in.is_return ||
+                        (in.is_indirect && (!in.is_call || in.rd == 0)) ||
                         (in.is_jump && !in.is_call);
         comment(c, &in);
 
@@ -863,13 +878,13 @@ static void emit_function(ectx *c, const a_func *fn) {
             }
             fprintf(f, "        PSP_CALL_BEGIN(0x%08Xu);\n", a + 8);
             if (is_import(an, in.target))
-                fprintf(f, "          psp_import_%08X();\n", in.target);
+                fprintf(f, "          psp_call_guest_fn(psp_import_%08X, 0x%08Xu);\n", in.target, a + 8);
             else if (is_function(an, in.target))
-                fprintf(f, "          psp_func_%08X();\n", in.target);
+                fprintf(f, "          psp_call_guest_fn(psp_func_%08X, 0x%08Xu);\n", in.target, a + 8);
             else if (owned_by(an, in.target, owner))
-                fprintf(f, "          psp_at_%08X();\n", in.target);
+                fprintf(f, "          psp_call_guest_fn(psp_at_%08X, 0x%08Xu);\n", in.target, a + 8);
             else
-                fprintf(f, "          psp_dispatch(0x%08Xu);\n", in.target);
+                fprintf(f, "          psp_call_guest_addr(0x%08Xu, 0x%08Xu);\n", in.target, a + 8);
             fprintf(f, "        PSP_CALL_END(0x%08Xu);\n", a + 8);
             /* With the slot in another body, the walk ends here and the
              * not-taken path reaches the slot by falling out. The taken path
@@ -1017,8 +1032,8 @@ static void emit_function(ectx *c, const a_func *fn) {
             /* The callee's frame expects to return to a + 8; see the jr $ra
              * case. Saved and restored, because the callee sets its own. */
             fprintf(f, "    PSP_CALL_BEGIN(0x%08Xu);\n", link ? a + 8 : 0u);
-            if (in.is_indirect) fprintf(f, "    psp_dispatch(_t);\n");
-            else                emit_static_call(c, in.target);
+            if (in.is_indirect) fprintf(f, "    psp_call_guest_addr(_t, 0x%08Xu);\n", link ? a + 8 : 0u);
+            else                emit_static_call(c, in.target, a + 8);
             fprintf(f, "    PSP_CALL_END(0x%08Xu);\n", link ? a + 8 : 0u);
             if (in.is_indirect) fprintf(f, "    }\n");
             if (have_slot && c->is_label[widx(an, a + 4)]) emit_slot_alias(c, a, &slot, 1);
@@ -1048,8 +1063,8 @@ static void emit_function(ectx *c, const a_func *fn) {
              * `return`, that leaves the whole frame early with its stack still
              * allocated. WTF's decompressor at 0x000824D0 does exactly this,
              * across a dozen split bodies, and the 896 bytes it leaked
-             * corrupted the heap. Every call pushes the return site it
-             * expects (PSP_CALL_BEGIN), and psp_ra_is_jump() decides: a
+             * corrupted the heap. The runtime helper pushes the return site
+             * each call expects, and psp_ra_is_jump() decides: a
              * return, a return past nested calls (unwound by PSP_CALL_END),
              * or a jump, which goes through dispatch in tail position like any
              * other cross-body transfer.
@@ -1082,7 +1097,7 @@ static void emit_function(ectx *c, const a_func *fn) {
 
         if (in.is_jump) {                        /* j */
             if (have_slot || taken_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
-            if (owned_by(an, in.target, owner) && !is_function(an, in.target)) {
+            if (owned_by(an, in.target, owner)) {
                 if (in.target <= a) fprintf(f, "    PSP_LOOP(0x%08Xu);\n", in.target);
                 fprintf(f, "    goto L_%08X;\n", in.target);
             } else {
@@ -1183,12 +1198,12 @@ static void emit_header(FILE *f, const ectx *c, const emit_opts *o) {
         "\n"
         "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
         "\n"
-        "/* A guest call: push the return site it expects, and after it returns,\n"
-        " * stop an unwind aimed here or pass on one aimed further out. */\n"
-        "#define PSP_CALL_BEGIN(r) { psp_frame _f; _f.ret = (r); _f.prev = psp_cpu.frame;"
-        " psp_cpu.frame = &_f;\n"
-        "#define PSP_CALL_END(r) psp_cpu.frame = _f.prev; if (psp_cpu.unwind) {"
-        " if (psp_cpu.unwind == (r)) psp_cpu.unwind = 0; else return; } }\n"
+        "/* The runtime call helper owns the guest return-site frame. Keeping\n"
+        " * its address out of this body permits terminal sibling calls even\n"
+        " * when the body also makes ordinary guest calls. Propagate only an\n"
+        " * unwind aimed further out; the helper consumes its own return site. */\n"
+        "#define PSP_CALL_BEGIN(r) {\n"
+        "#define PSP_CALL_END(r) if (psp_cpu.unwind) return; }\n"
         "\n"
         "/* Build with -DPSPRECOMP_TRACE to record every function entry. Costs\n"
         " * one store per call when on, and nothing at all when off. A dispatch\n"
@@ -1209,6 +1224,19 @@ static void emit_header(FILE *f, const ectx *c, const emit_opts *o) {
         "#  define PSP_SP_LEAVE(a) ((void)0)\n"
         "#  define PSP_SP_CALL(t,a,b) ((void)0)\n"
         "#  define PSP_MARK(a)  ((void)0)\n"
+        "#endif\n"
+        "/* Build with -DPSPRECOMP_LOOP_HOOK to have every backward branch call\n"
+        " * psp_loop_hook(target), defined by the runtime: a safe point inside a long\n"
+        " * guest loop, where a scheduler can preempt or deliver an interrupt. Off,\n"
+        " * PSP_LOOP is as above. */\n"
+        "#ifdef PSPRECOMP_LOOP_HOOK\n"
+        "void psp_loop_hook(uint32_t addr);\n"
+        "#  undef PSP_LOOP\n"
+        "#  ifdef PSPRECOMP_TRACE\n"
+        "#    define PSP_LOOP(a) do { psp_trace_loop(a); psp_loop_hook(a); } while (0)\n"
+        "#  else\n"
+        "#    define PSP_LOOP(a) psp_loop_hook(a)\n"
+        "#  endif\n"
         "#endif\n"
         "\n"
         "/* Register aliases, so the generated code reads like the assembly. */\n",
@@ -1379,6 +1407,41 @@ static int is_extern(const emit_opts *o, uint32_t addr) {
     return 0;
 }
 
+/* Report every hint that cannot apply.
+ *
+ * A hint that silently does nothing is the failure mode this whole file exists
+ * to avoid: the build succeeds, the recovery looks applied, and the address
+ * still misses at runtime. Two ways an address can land nowhere -- it is not
+ * inside any discovered function (a typo, or a block discovery has not reached
+ * yet), or it is a delay slot, which is emitted inline with its branch and
+ * skipped by the switch and the thunk loop on purpose. Neither is fatal: a game
+ * repository may carry hints for code only one entry point reaches, and a
+ * recompiler that refuses to build in that case would be worse than one that
+ * says so. */
+static void report_unapplied_hints(const ectx *c) {
+    const a_analysis *an = c->an;
+    const a_hints *h = c->hints;
+
+    if (!h) return;
+
+    for (int i = 0; i < h->nlabels; i++) {
+        uint32_t a = h->labels[i];
+        const a_func *owner = NULL;
+        for (int f = 0; f < an->nfuncs && !owner; f++)
+            if (owned_by(an, a, an->funcs[f].addr)) owner = &an->funcs[f];
+
+        if (!owner) {
+            fprintf(stderr, "hints: 0x%08X is not inside any discovered function, so it "
+                            "cannot become a dispatch entry\n", a);
+            continue;
+        }
+        if (c->is_slot[widx(an, a)]) {
+            fprintf(stderr, "hints: 0x%08X is a delay slot of its function, so it is "
+                            "emitted inline with its branch and has no entry of its own\n", a);
+        }
+    }
+}
+
 int a_emit(const a_analysis *an, const emit_opts *o) {
     outfile of;
     char name[256];
@@ -1392,6 +1455,7 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     c.out = NULL;
     c.an = an;
     c.func = NULL;
+    c.hints = o->hints;
     c.is_label = (uint8_t *)calloc(an->nwords ? an->nwords : 1, 1);
     c.is_slot  = (uint8_t *)calloc(an->nwords ? an->nwords : 1, 1);
     c.entries = NULL;
@@ -1413,6 +1477,7 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
      * belongs to a body emitted later (#7). Done before the header, so the
      * header can declare every interior-label thunk. */
     for (i = 0; i < an->nfuncs; i++) mark_labels(&c, &an->funcs[i]);
+    report_unapplied_hints(&c);
 
     /* Header */
     snprintf(name, sizeof name, "%s_funcs.h", o->prefix);
@@ -1512,6 +1577,8 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
 
     printf("wrote %s/%s_funcs_000..%03d.c  (%d functions, %d interior entries)\n",
            o->outdir, o->prefix, nunits - 1, an->nfuncs, c.nentries);
+    if (o->hints && o->hints->nlabels)
+        printf("hints:      %d address(es) forced to entries\n", o->hints->nlabels);
     printf("wrote %s/%s_funcs.h\n", o->outdir, o->prefix);
     printf("wrote %s/%s_imports.c (%d imports)\n", o->outdir, o->prefix, an->nimports);
     printf("wrote %s/%s_register.c\n", o->outdir, o->prefix);
@@ -1551,6 +1618,7 @@ int a_emit_one(const a_analysis *an, uint32_t addr, FILE *out) {
     c.out = out;
     c.an = an;
     c.func = fn;
+    c.hints = NULL;
     c.is_label = (uint8_t *)calloc(an->nwords ? an->nwords : 1, 1);
     c.is_slot  = (uint8_t *)calloc(an->nwords ? an->nwords : 1, 1);
     c.entries = NULL;

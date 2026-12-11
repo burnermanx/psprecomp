@@ -16,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <time.h>
 
 /* ISO offsets pass 2 GB, where Windows' 32-bit long truncates. */
 static int io_seek(FILE *f, int64_t off, int whence) {
@@ -350,7 +353,14 @@ static void map_path(const char *guest, char *out, size_t cap) {
 
 static void hle_Open(void) {
     char guest[512], host[1024];
-    psp_str(psp_arg(0), guest, sizeof guest);
+    uint32_t name = psp_arg(0);
+    if (!name) {
+        if (getenv("PSPRECOMP_TRACE_IO"))
+            fprintf(stderr, "io: open (null): invalid argument\n");
+        psp_ret(0x80010016u);  /* EINVAL; address zero may still be mapped */
+        return;
+    }
+    psp_str(name, guest, sizeof guest);
     uint32_t flags = psp_arg(1);
 
     /* The raw UMD device: no host file, just a sector cursor. */
@@ -366,7 +376,14 @@ static void hle_Open(void) {
         psp_ret(0x80010018);
         return;
     }
-
+    /* An empty filename maps to root/disc/. POSIX fopen may open that directory
+     * successfully, handing the guest a file descriptor that cannot read data. */
+    if (!guest[0]) {
+        if (getenv("PSPRECOMP_TRACE_IO"))
+            fprintf(stderr, "io: open (empty): not found\n");
+        psp_ret(0x80010002u);  /* ENOENT */
+        return;
+    }
     map_path(guest, host, sizeof host);
     if (g_overlay_guest[0] && !(flags & (PSP_O_WRONLY | PSP_O_TRUNC | PSP_O_APPEND | PSP_O_CREAT))) {
         char ov[1024];
@@ -405,6 +422,91 @@ static void hle_Open(void) {
     }
     fclose(f);
     psp_ret(0x80010018);              /* too many open files */
+}
+
+/* SceIoStat is 88 guest bytes, independent of the host's struct stat layout.
+ * Layout and type bits: PSPSDK src/user/pspiofilemgr_stat.h (BSD).
+ * The file-backed mount has no disc-sector metadata: st_private stays zero.
+ * Times use UTC and whole seconds; ctime is the host birth time on macOS and
+ * the host ctime elsewhere (not a promise of portable creation-time support). */
+static void stat_date(uint32_t at, time_t value) {
+    struct tm date;
+#ifdef _WIN32
+    if (gmtime_s(&date, &value) != 0) return;
+#else
+    if (!gmtime_r(&value, &date)) return;
+#endif
+    psp_write16(at,      (uint16_t)(date.tm_year + 1900));
+    psp_write16(at + 2,  (uint16_t)(date.tm_mon + 1));
+    psp_write16(at + 4,  (uint16_t)date.tm_mday);
+    psp_write16(at + 6,  (uint16_t)date.tm_hour);
+    psp_write16(at + 8,  (uint16_t)date.tm_min);
+    psp_write16(at + 10, (uint16_t)date.tm_sec);
+}
+
+static void hle_Getstat(void) {
+    uint32_t name = psp_arg(0), out = psp_arg(1);
+    char guest[512], host[1024];
+    if (!name || !out || !psp_mem_ptr(out, 88)) {
+        psp_ret(0x80010016u);  /* EINVAL; reject before any output write */
+        return;
+    }
+    unsigned n;
+    for (n = 0; n < sizeof guest; n++) {
+        const char *p = (const char *)psp_mem_ptr(name + n, 1);
+        if (!p) { psp_ret(0x80010016u); return; }
+        guest[n] = *p;
+        if (!guest[n]) break;
+    }
+    if (!n || n == sizeof guest) { psp_ret(0x80010016u); return; }
+    map_path(guest, host, sizeof host);
+    if (g_overlay_guest[0]) {          /* the size the game sees is the overlay's; the LBA stays the disc's */
+        char ov[1024];
+        map_path(g_overlay_guest, ov, sizeof ov);
+        if (!strcmp(ov, host)) snprintf(host, sizeof host, "%s", g_overlay_host);
+    }
+#ifdef _WIN32
+    struct _stat64 st;
+    int rc = _stat64(host, &st);
+#else
+    struct stat st;
+    int rc = stat(host, &st);
+#endif
+    if (rc != 0) {
+        uint32_t error = 0x80010005u;  /* EIO for other host failures */
+        if (errno == ENOENT || errno == ENOTDIR) error = 0x80010002u;
+        else if (errno == EACCES) error = 0x8001000Du;
+        psp_ret(error);
+        return;
+    }
+#ifdef _WIN32
+    int directory = (st.st_mode & _S_IFMT) == _S_IFDIR;
+    int regular = (st.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    int directory = S_ISDIR(st.st_mode);
+    int regular = S_ISREG(st.st_mode);
+#endif
+    if (!directory && !regular) { psp_ret(0x80010016u); return; }
+    for (unsigned i = 0; i < 88; i++) psp_write8(out + i, 0);
+    psp_write32(out, (directory ? 0x1000u : 0x2000u) | (st.st_mode & 0777u));
+    psp_write32(out + 4, directory ? 0x10u : 0x20u);
+    uint64_t size = (uint64_t)st.st_size;
+    psp_write32(out + 8, (uint32_t)size);
+    psp_write32(out + 12, (uint32_t)(size >> 32));
+#ifdef __APPLE__
+    stat_date(out + 16, st.st_birthtime);
+#else
+    stat_date(out + 16, st.st_ctime);
+#endif
+    stat_date(out + 32, st.st_atime);
+    stat_date(out + 48, st.st_mtime);
+    /* st_private[0..1] is the file's start LBA, which the disc check reads (zero when the root has no LBA table). */
+    for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
+        if (!strcmp(guest, g_disc_lba[i].guest)) {
+            psp_write32(out + 64, (uint32_t)g_disc_lba[i].lba);
+            psp_write32(out + 68, (uint32_t)(g_disc_lba[i].lba >> 32));
+        }
+    psp_ret(0);
 }
 
 static io_file *fd_arg(void) {
@@ -717,38 +819,6 @@ static void hle_WaitAsync(void) {
         psp_write32(res_ptr + 4, (uint32_t)(r >> 32));
     }
     psp_ret(0);   /* 0 = operation completed */
-}
-
-static void hle_Getstat(void) {
-    char guest[512], host[1024];
-    psp_str(psp_arg(0), guest, sizeof guest);
-    uint32_t st_ptr = psp_arg(1);
-    map_path(guest, host, sizeof host);
-    if (g_overlay_guest[0]) {          /* the size the game sees is the overlay's; the LBA stays the disc's */
-        char ov[1024];
-        map_path(g_overlay_guest, ov, sizeof ov);
-        if (!strcmp(ov, host)) snprintf(host, sizeof host, "%s", g_overlay_host);
-    }
-    struct stat st;
-    if (stat(host, &st) != 0) { psp_ret(0x80010002); return; }
-    if (st_ptr) {
-        for (uint32_t i = 0; i < 88; i += 4) psp_write32(st_ptr + i, 0);
-        int is_dir = S_ISDIR(st.st_mode);
-        psp_write32(st_ptr + 0, (is_dir ? 0x1000u : 0x2000u) | 0x01FFu);
-        psp_write32(st_ptr + 4, is_dir ? 0x10u : 0x20u);
-        /* SceIoStat: mode, attr, three 16-byte dates, u64 size at 56,
-         * st_private[6] at 64. The disc check reads st_private[0] as the
-         * file's start LBA. */
-        uint64_t sz = is_dir ? 0 : (uint64_t)st.st_size;
-        psp_write32(st_ptr + 56, (uint32_t)sz);
-        psp_write32(st_ptr + 60, (uint32_t)(sz >> 32));
-        for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
-            if (!strcmp(guest, g_disc_lba[i].guest)) {
-                psp_write32(st_ptr + 64, (uint32_t)g_disc_lba[i].lba);
-                psp_write32(st_ptr + 68, (uint32_t)(g_disc_lba[i].lba >> 32));
-            }
-    }
-    psp_ret(0);
 }
 
 static void hle_Chstat(void) { psp_ret(0); }

@@ -48,6 +48,14 @@ int  psp_host_call_depth(void);   /* nested psp_call_from_host calls on this hos
 extern volatile int psp_preempt_req;
 void psp_preempt_point(void);
 
+/* Guest calls own their return-site frame here, not in an emitted body.
+ * Keeping stack-local frame addresses out of bodies permits sibling-call
+ * optimization for terminal transfers between them. The caller sets guest
+ * link registers and propagates any nonzero unwind after this returns.
+ * Direct calls preserve their no-lookup behavior; fn must be non-NULL. */
+void psp_call_guest_fn(psp_fn_t fn, uint32_t return_site);
+void psp_call_guest_addr(uint32_t addr, uint32_t return_site);
+
 /* What a `jr $ra` to `ra` is. On the hardware it is just a jump; recompiled,
  * calls are C calls, so it is one of three things:
  *  - a return, when `ra` is the current call's return site (or the call was
@@ -76,7 +84,25 @@ void psp_trace_enter(uint32_t addr);
 void psp_trace_dump(void);
 void psp_trace_reset(void);
 uint32_t psp_trace_last(void);
+/* A hook on entry to specific functions.
+ *
+ * Bring-up repeatedly needs the arguments to one function out of thousands, but
+ * a single site is not enough to follow a chain: watching the first stops the
+ * observation of the second, so a host re-arms from inside each callback and
+ * everything in between goes unseen -- and an unobserved address reports "not
+ * reached" for something it simply was not watching. `_add` keeps the one-site
+ * call working exactly as before and lets a host register up to
+ * PSP_TRACE_WATCH_SLOTS independent sites instead.
+ *
+ * `psp_trace_watch` replaces the whole set with this one site, so a host that
+ * calls it after `_add` keeps only the site it just named. `_add` appends and
+ * never drops an existing site; it returns the slot, or -1 when the table is
+ * full, so a silently unobserved address cannot happen. */
+#define PSP_TRACE_WATCH_SLOTS 8
 void psp_trace_watch(uint32_t addr, void (*fn)(uint32_t));
+int  psp_trace_watch_add(uint32_t addr, void (*fn)(uint32_t));
+int  psp_trace_watch_count(void);
+void psp_trace_watch_clear(void);
 void psp_trace_loop(uint32_t addr);
 void psp_trace_mark(uint32_t addr);
 void psp_trace_sp(uint32_t fn, uint32_t sp_in, uint32_t sp_out);
@@ -105,6 +131,10 @@ typedef struct {
 int psp_sp_hist(psp_sp_site *out, int max);
 int psp_sp_call_hist(psp_sp_site *out, int max);
 void psp_trace_watch_label(uint32_t addr, void (*fn)(uint32_t));
+/* The same slots for label (non-entry) addresses; same replace/append rules. */
+int  psp_trace_watch_label_add(uint32_t addr, void (*fn)(uint32_t));
+int  psp_trace_watch_label_count(void);
+void psp_trace_watch_label_clear(void);
 void psp_trace_marks_init(uint32_t lo, uint32_t words);
 int psp_trace_was_marked(uint32_t addr);
 uint32_t psp_trace_loop_addr(void);

@@ -255,6 +255,18 @@ void psp_render_set_glyph_rules(const psp_glyph_rule *rules, int n);
 int psp_render_glyph_key(uint64_t key);
 void psp_render_set_glyph_map(const psp_glyph_map *m);
 
+/* Texture touch-up for a typo in the game's own art: a rule names a texture by the dump key and copies a rectangle of texels
+ * (sx,sy,cw,ch) over another place (dx,dy) of the same texture, in the guest's copy of it, the first time the texture is seen
+ * with that content. The texture then has a different content hash (and dump/pack key) from there on, so the dump, the pack
+ * and the upscale all work on the corrected art (a pack built before the rule has no entry for it). Bits per texel >= 8 only.
+ * The numbers in a rule are the only game-specific data. Vulkan backend only. */
+typedef struct {
+    uint64_t key;
+    int w, h;               /* the texture size, as part of the key */
+    int sx, sy, dx, dy, cw, ch;
+} psp_tex_patch;
+void psp_render_set_tex_patches(const psp_tex_patch *p, int n);
+
 /* Texture dump (EMOTIONALSENSE_TEX_DUMP). Writes RGBA8 PNGs, no dependency. */
 int  psp_tex_png_write(const char *path, const uint32_t *rgba, int w, int h);
 int  psp_tex_png_read(const char *path, uint32_t **rgba, int *w, int *h);
@@ -286,5 +298,8 @@ uint32_t psp_color_expand(uint32_t px, int fmt);
  * Anything undecodable returns opaque magenta and is counted. */
 uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y);
 uint64_t psp_render_unsupported_texels(void);
+/* Copies a cw x ch rectangle of texels inside the guest's copy of the texture (indices for an indexed one); 0 when the
+ * format is below 8 bits per texel or the rectangles leave the texture. */
+int psp_tex_copy_rect(const psp_draw_state *st, int sx, int sy, int dx, int dy, int cw, int ch);
 
 #endif

@@ -1628,6 +1628,10 @@ int psp_render_glyph_key(uint64_t key) {
     return 0;
 }
 
+static const psp_tex_patch *g_tex_patches;
+static int g_tex_patch_n;
+void psp_render_set_tex_patches(const psp_tex_patch *p, int n) { g_tex_patches = p; g_tex_patch_n = n; }
+
 static int glyph_has_rule(uint64_t key, int w, int h) {
     for (int i = 0; i < g_glyph_n; i++)
         if (g_glyph_rules[i].key == key && g_glyph_rules[i].w == w && g_glyph_rules[i].h == h)
@@ -2170,6 +2174,18 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     if (is_indexed && st->clut) {
         clut_hash = fnv1a_bytes(st->clut, 1024);
         clut_hashed = 1;
+    }
+
+    if (g_tex_patch_n) {   /* typo touch-up: the guest's copy is corrected once, then it hashes (and dumps, and packs) as the fixed art */
+        const uint64_t pk = dump_key(data_hash, clut_hash, st->tex_fmt, st->tex_w, st->tex_h);
+        for (int i = 0; i < g_tex_patch_n; i++) {
+            const psp_tex_patch *tp = &g_tex_patches[i];
+            if (tp->key != pk || tp->w != st->tex_w || tp->h != st->tex_h) continue;
+            const int ok = psp_tex_copy_rect(st, tp->sx, tp->sy, tp->dx, tp->dy, tp->cw, tp->ch);
+            psp_log("tex patch: key=%016llx %s\n", (unsigned long long)pk, ok ? "applied" : "not applied (format or rectangle)");
+            if (ok) data_hash = hash_texture_data(st);
+            break;
+        }
     }
 
     /* A circle/cross swap changes the pixels, so the swapped copy is a

@@ -171,6 +171,21 @@ static uint32_t dxt_texel(const psp_draw_state *st, uint32_t x, uint32_t y) {
     return out;
 }
 
+int psp_tex_copy_rect(const psp_draw_state *st, int sx, int sy, int dx, int dy, int cw, int ch) {
+    if (st->tex_fmt > PSP_TPSM_T32 || TEX_BPP[st->tex_fmt] < 8 || cw <= 0 || ch <= 0) return 0;
+    if (sx < 0 || sy < 0 || dx < 0 || dy < 0 || sx + cw > st->tex_w || dx + cw > st->tex_w ||
+        sy + ch > st->tex_h || dy + ch > st->tex_h) return 0;
+    const int bb = TEX_BPP[st->tex_fmt] / 8;
+    for (int y = 0; y < ch; y++)
+        for (int x = 0; x < cw; x++)
+            for (int b = 0; b < bb; b++) {
+                const uint32_t s = st->tex_addr + tex_offset(st, (uint32_t)((sx + x) * bb + b), (uint32_t)(sy + y));
+                const uint32_t d = st->tex_addr + tex_offset(st, (uint32_t)((dx + x) * bb + b), (uint32_t)(dy + y));
+                psp_write8(d, psp_read8(s));
+            }
+    return 1;
+}
+
 uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y) {
     if (st->tex_fmt > PSP_TPSM_DXT5 || st->tex_w <= 0 || st->tex_h <= 0 || st->tex_bw <= 0) {
         g_bad_texels++;

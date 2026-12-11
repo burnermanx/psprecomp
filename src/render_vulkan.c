@@ -2273,6 +2273,8 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     const int pfmt = pack ? pack->fmt : PSP_TEXFMT_RGBA;
     const int psrc = pack ? pack->tag : 0;
 
+    /* A repainted texture keeps level 0 only: the rules paint the base level, a lower one would still show the original symbol */
+    const int plev = pack && pack->levels > 1 && !glyph_swap ? pack->levels : 1;
     int match_same_geom = -1;
     for (int i = 2; i < MAX_TEX_CACHE; i++) {
         vk_tex_entry *e = &g_tex_cache[i];
@@ -2291,12 +2293,12 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
                 e->batch_used = g_batch_id;
                 return i;
             }
-            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && e->img_fmt == pfmt && e->img_levels == (pack && pack->levels > 1 ? pack->levels : 1) && !xj_pinned(e))
+            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && e->img_fmt == pfmt && e->img_levels == plev && !xj_pinned(e))
                 match_same_geom = i;
         }
     }
 
-    uint32_t bytes_needed = pack ? (uint32_t)pack->bytes : (uint32_t)up_w * (uint32_t)up_h * 4u;
+    uint32_t bytes_needed = pack && plev == pack->levels ? (uint32_t)pack->bytes : (uint32_t)up_w * (uint32_t)up_h * 4u;   /* level 0 of an RGBA file when the levels are dropped */
     const uint32_t al = pfmt != PSP_TEXFMT_RGBA ? 15u : 3u;       /* a block copy starts on a multiple of the 16-byte block */
     uint32_t aligned_off = (g_tex_staging_off + al) & ~al;
     if (aligned_off + bytes_needed > g_tex_cap || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
@@ -2304,7 +2306,6 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
         aligned_off = (g_tex_staging_off + al) & ~al;
     }
 
-    const int plev = pack && pack->levels > 1 ? pack->levels : 1;
     int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h, pfmt, plev);
     if (slot < 0) return g_dummy_white_slot;
 
@@ -2312,7 +2313,7 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     uint32_t *dst = (uint32_t *)(g_tex_staging_ptr + aligned_off);
     int w = st->tex_w, h = st->tex_h;
     if (pack) {
-        memcpy(dst, pack->px, (size_t)pack->bytes);
+        memcpy(dst, pack->px, (size_t)bytes_needed);
     } else if (!st->tex_swizzle && st->tex_fmt == PSP_TPSM_8888) {
         for (int y = 0; y < h; y++) {
             uint32_t row_addr = st->tex_addr + (uint32_t)(y * st->tex_bw) * 4u;
@@ -2333,6 +2334,12 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
         uint32_t *orig = malloc((size_t)up_w * (size_t)up_h * 4u);
         if (orig) {
             memcpy(orig, dst, (size_t)up_w * (size_t)up_h * 4u);
+            {   /* the first repaints are logged (scripted routes check that the button rules did act) */
+                static int nrep;
+                if (nrep < 8)
+                    psp_log("glyph repaint: n=%d key=%016llx map=%u\n", ++nrep, (unsigned long long)dump_key(data_hash_orig, clut_hash, st->tex_fmt,
+                            st->tex_w, st->tex_h), gmap_id);
+            }
             glyph_rewrite(dst, orig, up_w, uv_scale, dump_key(data_hash_orig, clut_hash, st->tex_fmt,
                                                               st->tex_w, st->tex_h), st->tex_w, st->tex_h);
             /* EMOTIONALSENSE_TEX_DUMP_GLYPH=<dir>: the rewritten copy, as <key>_m<map id>.png (a test aid: with the

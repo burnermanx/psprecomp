@@ -115,6 +115,7 @@ typedef struct {
     int               img_fmt;       /* PSP_TEXFMT_*: RGBA8, or the compressed blocks of a pack file */
     int               img_src;       /* 0 the game's own, else the tag of the pack entry it was made from */
     int               img_w, img_h;  /* size of the image actually allocated */
+    int               img_levels;    /* mip levels of the image (1, or more for a pack texture with EMOTIONALSENSE_PACK_MIPS) */
     uint64_t          xj_cur, xj_prev;   /* the last two journals (high fps) that draw with it */
 } vk_tex_entry;
 
@@ -535,7 +536,7 @@ static void sync_range(VkDeviceMemory mem, VkDeviceSize alloc, int coherent, int
     else vkFlushMappedMemoryRanges(g_dev, 1, &r);
 }
 
-static int create_image(uint32_t w, uint32_t h, VkFormat fmt,
+static int create_image_mips(uint32_t w, uint32_t h, uint32_t levels, VkFormat fmt,
                         VkImageUsageFlags usage, VkImageAspectFlags aspect,
                         VkImage *out_img, VkDeviceMemory *out_mem,
                         VkImageView *out_view) {
@@ -544,7 +545,7 @@ static int create_image(uint32_t w, uint32_t h, VkFormat fmt,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = fmt,
         .extent = { w, h, 1 },
-        .mipLevels = 1,
+        .mipLevels = levels,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -576,13 +577,20 @@ static int create_image(uint32_t w, uint32_t h, VkFormat fmt,
         .subresourceRange = {
             .aspectMask = aspect,
             .baseMipLevel = 0,
-            .levelCount = 1,
+            .levelCount = levels,
             .baseArrayLayer = 0,
             .layerCount = 1
         }
     };
     if (vkCreateImageView(g_dev, &ivci, NULL, out_view) != VK_SUCCESS) return -1;
     return 0;
+}
+
+static int create_image(uint32_t w, uint32_t h, VkFormat fmt,
+                        VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                        VkImage *out_img, VkDeviceMemory *out_mem,
+                        VkImageView *out_view) {
+    return create_image_mips(w, h, 1, fmt, usage, aspect, out_img, out_mem, out_view);
 }
 
 /* ---- Colour pack/unpack for 16-bit framebuffers -------------------------- */
@@ -1060,8 +1068,11 @@ static int tex_desc_write(vk_tex_entry *e) {
 
 static uint64_t g_tex_gpu_now, g_tex_gpu_peak;     /* bytes of texture images alive (what the formats need, not the driver's padding) */
 
-static uint64_t tex_img_bytes(int w, int h, int fmt) {
-    return fmt == PSP_TEXFMT_RGBA ? (uint64_t)w * (uint64_t)h * 4u : (uint64_t)psp_estx_payload_size(w, h);
+static uint64_t tex_img_bytes(int w, int h, int fmt, int levels) {
+    uint64_t t = 0;
+    for (int l = 0; l < levels; l++, w = w > 1 ? w >> 1 : 1, h = h > 1 ? h >> 1 : 1)
+        t += fmt == PSP_TEXFMT_RGBA ? (uint64_t)w * (uint64_t)h * 4u : (uint64_t)psp_estx_payload_size(w, h);
+    return t;
 }
 
 static VkFormat tex_vkfmt(int f) {
@@ -1069,7 +1080,7 @@ static VkFormat tex_vkfmt(int f) {
                                                                                 : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-static int alloc_tex_slot(int w, int h, int fmt) {
+static int alloc_tex_slot(int w, int h, int fmt, int levels) {
     int best = -1;
     uint64_t oldest = UINT64_MAX;
     for (int i = 2; i < MAX_TEX_CACHE; i++) {
@@ -1091,7 +1102,7 @@ static int alloc_tex_slot(int w, int h, int fmt) {
         }
     }
     vk_tex_entry *e = &g_tex_cache[best];
-    if (e->used && (e->img_w != w || e->img_h != h || e->img_fmt != fmt)) {
+    if (e->used && (e->img_w != w || e->img_h != h || e->img_fmt != fmt || e->img_levels != levels)) {
         fl_retire(e->gpu_seq);   /* a batch still in flight may sample it */
         vkDestroyImageView(g_dev, e->view, NULL);
         vkDestroyImage(g_dev, e->image, NULL);
@@ -1100,22 +1111,23 @@ static int alloc_tex_slot(int w, int h, int fmt) {
         e->view = VK_NULL_HANDLE;
         e->memory = VK_NULL_HANDLE;
         e->used = 0;
-        g_tex_gpu_now -= tex_img_bytes(e->img_w, e->img_h, e->img_fmt);
+        g_tex_gpu_now -= tex_img_bytes(e->img_w, e->img_h, e->img_fmt, e->img_levels);
     }
     if (!e->used) {
-        if (create_image((uint32_t)w, (uint32_t)h, tex_vkfmt(fmt),
+        if (create_image_mips((uint32_t)w, (uint32_t)h, (uint32_t)levels, tex_vkfmt(fmt),
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, &e->image, &e->memory, &e->view) != 0)
             return -1;
         if (tex_desc_write(e) != 0) return -1;
         e->used = 1;
         e->layout_ready = 0;
-        g_tex_gpu_now += tex_img_bytes(w, h, fmt);
+        g_tex_gpu_now += tex_img_bytes(w, h, fmt, levels);
         if (g_tex_gpu_now > g_tex_gpu_peak) g_tex_gpu_peak = g_tex_gpu_now;
     }
     e->img_w = w;
     e->img_h = h;
     e->img_fmt = fmt;
+    e->img_levels = levels;
     return best;
 }
 
@@ -1133,6 +1145,7 @@ static int queue_solid_texture(int slot, uint32_t color) {
         e->img_w = 1;
         e->img_h = 1;
         e->img_fmt = PSP_TEXFMT_RGBA;
+        e->img_levels = 1;
         e->layout_ready = 0;
     }
     uint32_t off = (g_tex_staging_off + 3u) & ~3u;
@@ -1180,7 +1193,8 @@ typedef struct {
     int       fmt;          /* PSP_TEXFMT_* */
     int       tag;          /* PACK_TAG_*: what made it (a cache entry made from another source is not a hit) */
     uint32_t  ready_gen;    /* the scene generation it became ready in */
-    uint64_t  bytes;        /* what an upload copies */
+    uint64_t  bytes;        /* what an upload copies (all the levels) */
+    int       levels;       /* mip levels in px, 1 unless EMOTIONALSENSE_PACK_MIPS */
     int       state;        /* 0 empty, 1 loaded (atomic: set last, read with acquire) */
 } vk_pack_entry;
 
@@ -1221,12 +1235,12 @@ static uint32_t pack_slot(uint64_t key) {
 }
 
 /* Insert one loaded file (g_pack_m held). Returns 0 when it fits, -1 when it does not. */
-static int pack_insert(uint64_t key, uint32_t *px, int w, int h, int fmt, uint64_t bytes) {
+static int pack_insert(uint64_t key, uint32_t *px, int w, int h, int fmt, uint64_t bytes, int levels) {
     uint32_t i = pack_slot(key);
     for (int probe = 0; probe < 64; probe++, i = (i + 1u) & (PACK_MAX - 1u)) {
         vk_pack_entry *e = &g_pack[i];
         if (e->state == 0) {
-            e->key = key; e->px = px; e->w = w; e->h = h; e->fmt = fmt; e->tag = PACK_TAG_PACK; e->bytes = bytes;
+            e->key = key; e->px = px; e->w = w; e->h = h; e->fmt = fmt; e->tag = PACK_TAG_PACK; e->bytes = bytes; e->levels = levels;
             e->ready_gen = __atomic_load_n(&g_scene_gen, __ATOMIC_RELAXED);
             g_pack_used++;
             if (fmt != PSP_TEXFMT_RGBA) g_pack_estx++;
@@ -1237,6 +1251,58 @@ static int pack_insert(uint64_t key, uint32_t *px, int w, int h, int fmt, uint64
         if (e->key == key) return 0;    /* same art twice; keep the first */
     }
     return -1;
+}
+
+/* EMOTIONALSENSE_PACK_MIPS=1 (off by default, so a pack is sampled exactly as before): a pack texture gets a full mip chain,
+ * made here on the loader thread, and the shader samples it with the hardware (F_MIPS) so a 4x texture drawn at 1x or 2x is
+ * averaged down instead of read one texel in 16. RGBA8 files: box filter. BC7 files: decoded (mode 6, what the converter
+ * writes), box filtered and encoded again per level; the file on disk stays as it is, so an older .estx keeps working.
+ * shortcut: ASTC files get no levels (no decoder here), when the Android pack needs them write them in the .estx. */
+#define PACK_MIP_MAX 14
+static int pack_mips_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("EMOTIONALSENSE_PACK_MIPS"); on = e && *e && strcmp(e, "0") != 0; }
+    return on;
+}
+
+static void pack_make_mips(uint32_t **pxp, int w, int h, int fmt, uint64_t *bytes, int *levels) {
+    if (fmt == PSP_TEXFMT_ASTC4 || w < 2 || h < 2) return;
+    int n = 1;
+    for (int m = w > h ? w : h; m > 1 && n < PACK_MIP_MAX; m >>= 1) n++;
+    uint64_t total = 0;
+    for (int l = 0, lw = w, lh = h; l < n; l++, lw = lw > 1 ? lw >> 1 : 1, lh = lh > 1 ? lh >> 1 : 1)
+        total += fmt == PSP_TEXFMT_RGBA ? (uint64_t)lw * (uint64_t)lh * 4u : psp_estx_payload_size(lw, lh);
+    uint8_t *out = malloc((size_t)total);
+    uint32_t *cur = malloc((size_t)w * (size_t)h * 4u);
+    if (!out || !cur) { free(out); free(cur); return; }
+    if (fmt == PSP_TEXFMT_RGBA) memcpy(cur, *pxp, (size_t)w * (size_t)h * 4u);
+    else if (psp_bc7_decode((const uint8_t *)*pxp, w, h, cur) != 0) { free(out); free(cur); return; }
+    memcpy(out, *pxp, fmt == PSP_TEXFMT_RGBA ? (size_t)w * (size_t)h * 4u : psp_estx_payload_size(w, h));   /* level 0 as loaded */
+    size_t off = fmt == PSP_TEXFMT_RGBA ? (size_t)w * (size_t)h * 4u : psp_estx_payload_size(w, h);
+    int cw = w, ch = h;
+    for (int l = 1; l < n; l++) {
+        const int nw = cw > 1 ? cw >> 1 : 1, nh = ch > 1 ? ch >> 1 : 1;
+        uint32_t *nx = malloc((size_t)nw * (size_t)nh * 4u);
+        if (!nx) { free(out); free(cur); return; }
+        for (int y = 0; y < nh; y++)
+            for (int x = 0; x < nw; x++) {
+                const int x0 = x * 2, x1 = x0 + 1 < cw ? x0 + 1 : x0, y0 = y * 2, y1 = y0 + 1 < ch ? y0 + 1 : y0;
+                const uint32_t q[4] = { cur[y0 * cw + x0], cur[y0 * cw + x1], cur[y1 * cw + x0], cur[y1 * cw + x1] };
+                uint32_t v = 0;
+                for (int c = 0; c < 32; c += 8)
+                    v |= (((q[0] >> c & 255u) + (q[1] >> c & 255u) + (q[2] >> c & 255u) + (q[3] >> c & 255u) + 2u) >> 2) << c;
+                nx[y * nw + x] = v;
+            }
+        free(cur);
+        cur = nx; cw = nw; ch = nh;
+        if (fmt == PSP_TEXFMT_RGBA) { memcpy(out + off, cur, (size_t)cw * (size_t)ch * 4u); off += (size_t)cw * (size_t)ch * 4u; }
+        else { psp_bc7_encode(cur, cw, ch, out + off); off += psp_estx_payload_size(cw, ch); }
+    }
+    free(cur);
+    free(*pxp);
+    *pxp = (uint32_t *)out;
+    *bytes = total;
+    *levels = n;
 }
 
 /* Load one file of the pack on a helper thread. */
@@ -1266,6 +1332,8 @@ static void pack_load_job(const vk_pack_job *j) {
         if (psp_tex_png_read(path, &px, &w, &h) != 0) return;
         bytes = (uint64_t)w * (uint64_t)h * 4u;
     }
+    int levels = 1;
+    if (pack_mips_on()) pack_make_mips(&px, w, h, fmt, &bytes, &levels);
     pthread_mutex_lock(&g_pack_m);
     if (g_pack_bytes + bytes > g_pack_limit) {
         free(px);
@@ -1274,7 +1342,7 @@ static void pack_load_job(const vk_pack_job *j) {
             psp_log("tex pack: over the %llu MiB budget, keeping the original textures\n",
                     (unsigned long long)(g_pack_limit >> 20));
         }
-    } else if (pack_insert(j->key, px, w, h, fmt, bytes) != 0) free(px);
+    } else if (pack_insert(j->key, px, w, h, fmt, bytes, levels) != 0) free(px);
     pthread_mutex_unlock(&g_pack_m);
 }
 
@@ -2206,7 +2274,7 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
                 e->batch_used = g_batch_id;
                 return i;
             }
-            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && e->img_fmt == pfmt && !xj_pinned(e))
+            if (e->batch_used != g_batch_id && e->img_w == up_w && e->img_h == up_h && e->img_fmt == pfmt && e->img_levels == (pack && pack->levels > 1 ? pack->levels : 1) && !xj_pinned(e))
                 match_same_geom = i;
         }
     }
@@ -2219,7 +2287,8 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
         aligned_off = (g_tex_staging_off + al) & ~al;
     }
 
-    int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h, pfmt);
+    const int plev = pack && pack->levels > 1 ? pack->levels : 1;
+    int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h, pfmt, plev);
     if (slot < 0) return g_dummy_white_slot;
 
     /* Decode texture into staging buffer */
@@ -3077,10 +3146,11 @@ VkPhysicalDeviceProperties chosen_props;
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = VK_FILTER_NEAREST,
         .minFilter = VK_FILTER_NEAREST,
-        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,   /* only pack textures with levels (F_MIPS) ever look at a level above 0 */
+        .maxLod = 1000.0f,   /* VK_LOD_CLAMP_NONE */
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,   /* texelFetch ignores it; F_MIPS draws clamp in the shader */
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT
     };
     if (vkCreateSampler(g_dev, &sci, NULL, &g_sampler) != VK_SUCCESS) {
         g_vk_failed = 1;
@@ -3372,19 +3442,27 @@ static void vk_flush(void) {
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = te->image,
-                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)(te->img_levels > 1 ? te->img_levels : 1), 0, 1 }
             };
             /* A batch submitted earlier may still sample this image: wait for its fragment shaders first. */
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
-            VkBufferImageCopy bic = {
-                .bufferOffset = (VkDeviceSize)g_cur * g_tex_cap + g_tex_uploads[i].staging_offset,
-                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                .imageExtent = { (uint32_t)g_tex_uploads[i].w, (uint32_t)g_tex_uploads[i].h, 1 }
-            };
+            /* the levels of a pack texture with mips follow each other in the staging data (see pack_make_mips) */
+            VkBufferImageCopy bic[PACK_MIP_MAX];
+            VkDeviceSize boff = (VkDeviceSize)g_cur * g_tex_cap + g_tex_uploads[i].staging_offset;
+            const int nlev = te->img_levels > 1 && te->img_levels <= PACK_MIP_MAX ? te->img_levels : 1;
+            for (int l = 0, lw = g_tex_uploads[i].w, lh = g_tex_uploads[i].h; l < nlev;
+                 l++, lw = lw > 1 ? lw >> 1 : 1, lh = lh > 1 ? lh >> 1 : 1) {
+                bic[l] = (VkBufferImageCopy){
+                    .bufferOffset = boff,
+                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)l, 0, 1 },
+                    .imageExtent = { (uint32_t)lw, (uint32_t)lh, 1 }
+                };
+                boff += tex_img_bytes(lw, lh, te->img_fmt, 1);
+            }
             vkCmdCopyBufferToImage(cmd, g_tex_staging_buf, te->image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)nlev, bic);
 
             imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             imb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -3954,7 +4032,8 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
                      ((uint32_t)(st->atest_ref & 0xFF) << 16) |
                      ((uint32_t)(st->atest_mask & 0xFF) << 24) |
                      ((tex_bilinear(st) ? 8192u : 0u)) |   /* F_BILINEAR */
-                     ((tex_bilinear(st) && g_scale > 1 && g_hw_linear) ? 16384u : 0u);  /* F_HWLINEAR */
+                     ((tex_bilinear(st) && g_scale > 1 && g_hw_linear) ? 16384u : 0u) |  /* F_HWLINEAR */
+                     (g_tex_cache[tex_slot].img_levels > 1 ? 32768u : 0u);     /* F_MIPS */
 
     uint32_t ctest_ref = (!st->clear && st->ctest_enable)
         ? ((st->ctest_ref & 0x00FFFFFFu) | ((uint32_t)(st->ctest_func & 3) << 24) | 0x80000000u)

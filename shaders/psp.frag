@@ -35,6 +35,7 @@ const uint F_DOUBLE   = 256u;
 const uint F_ATEST    = 512u;
 const uint F_BILINEAR = 8192u;
 const uint F_HWLINEAR = 16384u;   /* with F_BILINEAR: the sampler's LINEAR filter (above 1x) */
+const uint F_MIPS     = 32768u;   /* the image has mip levels (pack texture, EMOTIONALSENSE_PACK_MIPS): the sampler picks the level */
 
 /* Wrap one tap coordinate. Clamp and power-of-two mirror are the only modes
  * the GE has. */
@@ -148,7 +149,8 @@ void main() {
                     (pc.flags & F_TEX) != 0u && pc.tex_w > 0 && pc.tex_h > 0;
     if (textured) {
         ivec4 t;
-        if ((pc.flags & F_BILINEAR) == 0u)       t = tap(ivec2(floor(v_uv)));
+        if ((pc.flags & F_MIPS) != 0u)           t = sample_hw(v_uv);
+        else if ((pc.flags & F_BILINEAR) == 0u)  t = tap(ivec2(floor(v_uv)));
         else if ((pc.flags & F_HWLINEAR) != 0u)  t = sample_hw(v_uv);
         else                                     t = sample_bilinear(v_uv);
         outc = clamp(combine(t, c), ivec4(0), ivec4(255));

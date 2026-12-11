@@ -129,3 +129,14 @@ existing interpreter, not from reading theirs — deliberately, because that
 project incorporates GPL code from PPSSPP in parts of its HLE and psprecomp
 keeps a hard MIT boundary. Their *result* is evidence the problem is tractable;
 their *implementation* is not something this project can borrow from.
+
+## Pack texture mip levels (`EMOTIONALSENSE_PACK_MIPS`)
+
+Off by default: a texture pack is sampled exactly as before (`texelFetch` at level 0, one texel in 16 for a 4x pack drawn at
+internal scale 1). With `EMOTIONALSENSE_PACK_MIPS=1` every pack texture gets a full mip chain on its loader thread: box filter
+for RGBA8 files; BC7 `.estx` files are decoded (mode 6), reduced and encoded again per level (the file on disk is untouched, so
+a pack made before this keeps working); ASTC files get no levels. The levels follow each other in the staging data, the image is
+created with `mipLevels = n`, and draws of such an image set `F_MIPS` (bit 15 of the push-constant flags), which makes the
+fragment shader sample through the sampler (nearest or linear filter by the GE state, linear between levels). Cost: about +33%
+of the pack's RAM and GPU memory and a one-off encode in the background (about 1.8 s of CPU for 168 BC7 textures). The samplers
+now allow all levels, which changes nothing for the one-level images the game's own textures use.

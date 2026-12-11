@@ -2178,14 +2178,15 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
 
     if (g_tex_patch_n) {   /* typo touch-up: the guest's copy is corrected once, then it hashes (and dumps, and packs) as the fixed art */
         const uint64_t pk = dump_key(data_hash, clut_hash, st->tex_fmt, st->tex_w, st->tex_h);
+        int changed = 0;   /* every patch of the key, in order; all match the original key; one rehash at the end */
         for (int i = 0; i < g_tex_patch_n; i++) {
             const psp_tex_patch *tp = &g_tex_patches[i];
             if (tp->key != pk || tp->w != st->tex_w || tp->h != st->tex_h) continue;
             const int ok = psp_tex_copy_rect(st, tp->sx, tp->sy, tp->dx, tp->dy, tp->cw, tp->ch);
             psp_log("tex patch: key=%016llx %s\n", (unsigned long long)pk, ok ? "applied" : "not applied (format or rectangle)");
-            if (ok) data_hash = hash_texture_data(st);
-            break;
+            changed |= ok;
         }
+        if (changed) data_hash = hash_texture_data(st);
     }
 
     /* A circle/cross swap changes the pixels, so the swapped copy is a

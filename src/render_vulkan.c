@@ -1647,18 +1647,22 @@ int psp_render_hide_seen(int i, int *rect) {
     for (int k = 0; k < 5; k++) rect[k] = g_hide_last[i][k];   /* x0 y0 x1 y1 and the alpha (0..255) of its first vertex */
     return g_hide_last_n[i];
 }
-static int g_hide_done[8][5], g_hide_done_n[8];
+static int g_hide_done[8][5], g_hide_done_n[8], g_hide_prev[8][5], g_hide_prev_n[8], g_hide_prev2[8][5], g_hide_prev2_n[8];
 static void hide_frame_end(void) {          /* the frame's draws are all in: the places it was seen at wait for the export */
     for (int i = 0; i < g_hide_n; i++) {
-        for (int k = 0; k < 5; k++) g_hide_done[i][k] = g_hide_cur[i][k];
+        for (int k = 0; k < 5; k++) { g_hide_prev2[i][k] = g_hide_prev[i][k]; g_hide_prev[i][k] = g_hide_done[i][k]; g_hide_done[i][k] = g_hide_cur[i][k]; }
+        g_hide_prev2_n[i] = g_hide_prev_n[i];
+        g_hide_prev_n[i] = g_hide_done_n[i];
         g_hide_done_n[i] = g_hide_cur_n[i];
         g_hide_cur_n[i] = 0;
     }
 }
+/* shortcut: two frames of delay, measured: the picture that leaves at a present holds the draws of two presents before (the game draws one
+ * buffer while the other is shown); a game that presents what it just drew would need the newest. */
 static void hide_export(void) {             /* the frame left for the window (copy or publish): its places become the visible ones */
     for (int i = 0; i < g_hide_n; i++) {
-        for (int k = 0; k < 5; k++) g_hide_last[i][k] = g_hide_done[i][k];
-        g_hide_last_n[i] = g_hide_done_n[i];
+        for (int k = 0; k < 5; k++) g_hide_last[i][k] = g_hide_prev2[i][k];
+        g_hide_last_n[i] = g_hide_prev2_n[i];
     }
 }
 

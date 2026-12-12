@@ -1838,6 +1838,19 @@ static void pill_paint(uint32_t *px, int stride, int ph, int X, int Y, int W, in
     /* An upscaled pack smears the word a couple of texels past the box: erase that margin too, each row
      * blended between the farthest opaque texels within it (texels outside the pill are skipped, so the
      * rim stays). Native textures (s = 1) keep the box and its two neighbours. */
+    /* the game's word sits lower in its box than the box's middle: the new label is centred on the word's rows */
+    int iy0 = -1, iy1 = -1;
+    for (int y = 0; y < H; y++) {
+        const size_t row = (size_t)(Y + y) * (size_t)stride;
+        const uint32_t e = px[row + (size_t)(X - 1)];
+        if ((e >> 24) < 0xE0) continue;
+        for (int x = 0; x < W; x++) {
+            const uint32_t q = px[row + (size_t)(X + x)];
+            int d = 0;
+            for (int c = 0; c < 24; c += 8) d += abs((int)((q >> c) & 0xFF) - (int)((e >> c) & 0xFF));
+            if ((q >> 24) >= 0xE0 && d > 144) { if (iy0 < 0) iy0 = y; iy1 = y; break; }
+        }
+    }
     const int m = s > 1 ? 2 * s - 1 : 0;
     for (int y = Y - m; y < Y + H + m; y++) {
         if (y < 0 || y >= ph) continue;
@@ -1863,7 +1876,7 @@ static void pill_paint(uint32_t *px, int stride, int ph, int X, int Y, int W, in
         }
     }
     uint32_t col = rgb ? (0xFF000000u | ((rgb & 0xFF) << 16) | (rgb & 0xFF00u) | ((rgb >> 16) & 0xFF)) : 0xFF181818u;
-    const float cx = (float)X + (float)W * 0.5f, cy = (float)Y + (float)H * 0.5f;
+    const float cx = (float)X + (float)W * 0.5f, cy = iy0 >= 0 ? (float)Y + (float)(iy0 + iy1 + 1) * 0.5f : (float)Y + (float)H * 0.5f;
     const int pad = s;                                              /* an icon may be a little taller than the box */
     for (int y = Y - pad; y < Y + H + pad; y++)
         for (int x = X - pad; x < X + W + pad; x++) {

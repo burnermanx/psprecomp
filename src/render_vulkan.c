@@ -1835,15 +1835,27 @@ static float pill_label_cov(const char *lb, float x, float y, float ppt) {
 static void pill_paint(uint32_t *px, int stride, int ph, int X, int Y, int W, int H, int s, const char *label,
                        uint32_t rgb) {
     if (X < 1 || Y < 0 || X + W + 1 > stride || Y + H > ph) return;
-    /* erase: per row, blend the texels just outside the box (only where the pill is opaque) */
-    for (int y = 0; y < H; y++) {
-        uint32_t a = px[(size_t)(Y + y) * (size_t)stride + (size_t)(X - 1)];
-        uint32_t b = px[(size_t)(Y + y) * (size_t)stride + (size_t)(X + W)];
-        if ((a >> 24) < 0xE0 || (b >> 24) < 0xE0) continue;
-        for (int x = 0; x < W; x++) {
-            uint32_t *p = &px[(size_t)(Y + y) * (size_t)stride + (size_t)(X + x)];
+    /* An upscaled pack smears the word a couple of texels past the box: erase that margin too, each row
+     * blended between the farthest opaque texels within it (texels outside the pill are skipped, so the
+     * rim stays). Native textures (s = 1) keep the box and its two neighbours. */
+    const int m = s > 1 ? 2 * s - 1 : 0;
+    for (int y = Y - m; y < Y + H + m; y++) {
+        if (y < 0 || y >= ph) continue;
+        const size_t row = (size_t)y * (size_t)stride;
+        int la = -1, rb = -1;
+        for (int x = X - m - 1 < 0 ? 0 : X - m - 1; x < X && la < 0; x++)
+            if ((px[row + (size_t)x] >> 24) >= 0xE0) la = x;
+        for (int x = X + W + m >= stride ? stride - 1 : X + W + m; x >= X + W && rb < 0; x--)
+            if ((px[row + (size_t)x] >> 24) >= 0xE0) rb = x;
+        if (la < 0 && rb < 0) continue;
+        const uint32_t a = px[row + (size_t)(la >= 0 ? la : rb)], b = px[row + (size_t)(rb >= 0 ? rb : la)];
+        if (la < 0) la = X - 1;
+        if (rb < 0) rb = X + W;
+        const int ew = rb - la - 1;
+        for (int x = 0; x < ew; x++) {
+            uint32_t *p = &px[row + (size_t)(la + 1 + x)];
             if ((*p >> 24) < 0xE0) continue;
-            int t = W > 1 ? x * 256 / (W - 1) : 0;
+            int t = ew > 1 ? x * 256 / (ew - 1) : 0;
             uint32_t o = 0xFF000000u;
             for (int c = 0; c < 24; c += 8)
                 o |= (uint32_t)((((a >> c) & 0xFF) * (256 - t) + ((b >> c) & 0xFF) * t) >> 8) << c;

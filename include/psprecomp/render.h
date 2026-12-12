@@ -267,6 +267,13 @@ typedef struct {
 } psp_tex_patch;
 void psp_render_set_tex_patches(const psp_tex_patch *p, int n);
 
+/* Hidden draws: a draw with a texture of this dump key whose vertices all lie inside (x0,y0)-(x1,y1) (PSP pixels) is not
+ * drawn. The union of the hidden draws of one frame is kept for the host, which draws a widget of its own there (an overlay):
+ * psp_render_hide_seen gives, for rule i, the bounding box of the last presented frame into rect[5] (x0,y0,x1,y1 and the alpha 0..255 of the first vertex) and returns the number of draws, 0 if none. Vulkan only. */
+typedef struct { uint64_t key; int x0, y0, x1, y1; } psp_hide_rule;
+void psp_render_set_hide_rules(const psp_hide_rule *r, int n);   /* at most 8 */
+int  psp_render_hide_seen(int i, int *rect);
+
 /* Texture dump (EMOTIONALSENSE_TEX_DUMP). Writes RGBA8 PNGs, no dependency. */
 int  psp_tex_png_write(const char *path, const uint32_t *rgba, int w, int h);
 int  psp_tex_png_read(const char *path, uint32_t **rgba, int *w, int *h);

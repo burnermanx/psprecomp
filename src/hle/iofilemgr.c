@@ -90,14 +90,16 @@ static uint64_t g_bytes_read;
  * KR 1.00 disc's; another edition's are in <root>/disc_lba.txt (one "guest path
  * LBA" per line, written by the launcher from the player's own disc) and replace
  * these when psp_io_set_root reads it.
- * shortcut: only these containers are mapped; add entries if another file is
- * ever read raw. */
-static struct { const char *guest; uint64_t lba; } g_disc_lba[] = {
+ * Any other path in <root>/disc_lba.txt is appended (up to DISC_LBA_MAX): an edition whose check stats another file (the Black
+ * Square's reads USRDIR/DATA00.tpk) needs its LBA in st_private. */
+#define DISC_LBA_MAX 512
+static struct { char guest[200]; uint64_t lba; } g_disc_lba[DISC_LBA_MAX] = {
     { "disc0:/PSP_GAME/INSDIR/DATA.TPA",    54496 },
     { "disc0:/PSP_GAME/INSDIR/STREAMI.TPA", 155184 },
     { "disc0:/PSP_GAME/INSDIR/STREAMS.TPA", 189024 },
     { "disc0:/PSP_GAME/USRDIR/STREAMV.TPA", 469104 },
 };
+static size_t g_disc_lba_n = 4;
 
 static char g_overlay_guest[160], g_overlay_host[1024];
 
@@ -115,8 +117,8 @@ void psp_io_set_overlay(const char *guest_path, const char *host_path) {
     snprintf(g_overlay_host, sizeof g_overlay_host, "%s", host_path);
 }
 
-/* <root>/disc_lba.txt: "disc0:/PSP_GAME/INSDIR/DATA.TPA 54496" per line; '#' starts a comment; a path that is not one of
- * the containers above, or a line that does not parse, is ignored. No file: the built-in (KR 1.00) values stay. */
+/* <root>/disc_lba.txt: "disc0:/PSP_GAME/INSDIR/DATA.TPA 54496" per line; '#' starts a comment; a line that does not parse is
+ * ignored; a path not in the table is appended. No file: the built-in (KR 1.00) values stay. */
 static void load_disc_lba(const char *root) {
     char path[600];
     snprintf(path, sizeof path, "%s/disc_lba.txt", root);
@@ -129,14 +131,20 @@ static void load_disc_lba(const char *root) {
         char guest[300];
         unsigned long long lba;
         if (sscanf(line, "%299s %llu", guest, &lba) != 2) continue;
-        for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
-            if (!strcmp(guest, g_disc_lba[i].guest)) g_disc_lba[i].lba = lba;
+        size_t i;
+        for (i = 0; i < g_disc_lba_n; i++)
+            if (!strcmp(guest, g_disc_lba[i].guest)) { g_disc_lba[i].lba = lba; break; }
+        if (i == g_disc_lba_n && i < DISC_LBA_MAX && strlen(guest) < sizeof g_disc_lba[0].guest) {
+            memcpy(g_disc_lba[i].guest, guest, strlen(guest) + 1);
+            g_disc_lba[i].lba = lba;
+            g_disc_lba_n++;
+        }
     }
     fclose(f);
 }
 
 uint64_t psp_io_disc_lba(const char *guest) {
-    for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
+    for (size_t i = 0; i < g_disc_lba_n; i++)
         if (!strcmp(guest, g_disc_lba[i].guest)) return g_disc_lba[i].lba;
     return 0;
 }
@@ -501,7 +509,7 @@ static void hle_Getstat(void) {
     stat_date(out + 32, st.st_atime);
     stat_date(out + 48, st.st_mtime);
     /* st_private[0..1] is the file's start LBA, which the disc check reads (zero when the root has no LBA table). */
-    for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++)
+    for (size_t i = 0; i < g_disc_lba_n; i++)
         if (!strcmp(guest, g_disc_lba[i].guest)) {
             psp_write32(out + 64, (uint32_t)g_disc_lba[i].lba);
             psp_write32(out + 68, (uint32_t)(g_disc_lba[i].lba >> 32));
@@ -532,7 +540,7 @@ static void hle_Close(void) {
 static int raw_read(io_file *h, uint8_t *dst, uint32_t bytes) {
     const char *guest = NULL;
     uint64_t base = 0;
-    for (size_t i = 0; i < sizeof g_disc_lba / sizeof *g_disc_lba; i++) {
+    for (size_t i = 0; i < g_disc_lba_n; i++) {
         if (h->lba >= g_disc_lba[i].lba && g_disc_lba[i].lba >= base) {
             base = g_disc_lba[i].lba;
             guest = g_disc_lba[i].guest;

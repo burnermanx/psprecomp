@@ -22,6 +22,7 @@
 #include "mem.h"
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 
 #ifdef __cplusplus
@@ -199,6 +200,16 @@ uint64_t psp_io_disc_lba(const char *guest);
  * (a normal open; the raw-sector reads of the disc check keep using the
  * original). NULL host_path removes it. The paths are copied. */
 void psp_io_set_overlay(const char *guest_path, const char *host_path);
+/* A read-only file the host builds in memory/from pieces: opens of `guest_path` (read-only) and Getstat's size use it
+ * instead of the host file (which still has to exist for Getstat). read() returns the bytes copied at `off`. */
+typedef struct psp_io_vfile {
+    uint64_t size;
+    int64_t (*read)(void *ctx, uint64_t off, void *dst, size_t n);
+    void *ctx;
+} psp_io_vfile;
+/* Host path of a guest path (disc0:/ms0: rules, case-insensitive on the Memory Stick) in `out`; 1 when a regular file is there. */
+int psp_io_host_path(const char *guest, char *out, size_t cap);
+void psp_io_add_virtual(const char *guest_path, const psp_io_vfile *vf);
 const char *psp_io_root(void);
 void psp_io_escape_name(const char *in, char *out, size_t cap);
 uint64_t psp_io_bytes_read(void);

@@ -58,7 +58,7 @@ static int64_t io_tell(FILE *f) {
 #define PSP_O_CREAT  0x0200
 #define PSP_O_TRUNC  0x0400
 
-typedef struct { FILE *f; int used; int raw; uint64_t lba; char guest[96]; } io_file;
+typedef struct { FILE *f; int used; int raw; uint64_t lba; char guest[96]; const psp_io_vfile *virt; uint64_t vpos; } io_file;
 
 typedef struct {
     int used;
@@ -102,6 +102,38 @@ static struct { char guest[200]; uint64_t lba; } g_disc_lba[DISC_LBA_MAX] = {
 static size_t g_disc_lba_n = 4;
 
 static char g_overlay_guest[160], g_overlay_host[1024];
+
+/* Virtual read-only files (psp_io_add_virtual). Key = guest path lower-cased with "/" after "disc0:"/"ms0:" dropped. */
+#define MAX_VIRT 8
+static struct { char key[200]; psp_io_vfile vf; } g_virt[MAX_VIRT];
+
+static void virt_key(const char *guest, char *out, size_t cap) {
+    size_t n = 0;
+    for (const char *p = guest; *p && n + 1 < cap; p++) {
+        if (*p == '/' && n && out[n - 1] == ':') continue;
+        out[n++] = (char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+    }
+    out[n] = '\0';
+}
+
+void psp_io_add_virtual(const char *guest_path, const psp_io_vfile *vf) {
+    char key[200];
+    virt_key(guest_path, key, sizeof key);
+    for (int i = 0; i < MAX_VIRT; i++)
+        if (!g_virt[i].key[0] || !strcmp(g_virt[i].key, key)) {
+            snprintf(g_virt[i].key, sizeof g_virt[i].key, "%s", key);
+            g_virt[i].vf = *vf;
+            return;
+        }
+}
+
+static const psp_io_vfile *virt_find(const char *guest) {
+    char key[200];
+    virt_key(guest, key, sizeof key);
+    for (int i = 0; i < MAX_VIRT; i++)
+        if (g_virt[i].key[0] && !strcmp(g_virt[i].key, key)) return &g_virt[i].vf;
+    return NULL;
+}
 
 /* PSPRECOMP_TRACE_IO=1, read once. */
 static int trace_io(void) {
@@ -173,6 +205,7 @@ void psp_io_reset(void) {
         g_file[i].used = 0;
         g_file[i].f = NULL;
         g_file[i].raw = 0;
+        g_file[i].virt = NULL;
     }
     for (int i = 0; i < MAX_DIRS; i++) {
         if (!g_dir[i].used) continue;
@@ -367,6 +400,12 @@ static void map_path(const char *guest, char *out, size_t cap) {
     snprintf(out, cap, "%s/%s/%s", root, sub, esc);
 }
 
+int psp_io_host_path(const char *guest, char *out, size_t cap) {
+    struct stat st;
+    map_path(guest, out, cap);
+    return stat(out, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+}
+
 static void hle_Open(void) {
     char guest[512], host[1024];
     uint32_t name = psp_arg(0);
@@ -407,6 +446,25 @@ static void hle_Open(void) {
         if (!strcmp(ov, host)) snprintf(host, sizeof host, "%s", g_overlay_host);
     }
 
+    if (!(flags & (PSP_O_WRONLY | PSP_O_TRUNC | PSP_O_APPEND | PSP_O_CREAT))) {
+        const psp_io_vfile *vf = virt_find(guest);
+        if (vf) {
+            for (int i = 0; i < MAX_FILES; i++) {
+                if (g_file[i].used) continue;
+                g_file[i].f = NULL;
+                g_file[i].virt = vf;
+                g_file[i].vpos = 0;
+                g_file[i].used = 1;
+                snprintf(g_file[i].guest, sizeof g_file[i].guest, "%s", guest);
+                if (getenv("PSPRECOMP_TRACE_IO")) psp_log("io: open \"%s\" -> virtual (%llu bytes) fd %d: ok\n", guest, (unsigned long long)vf->size, i + 3);
+                psp_ret((uint32_t)(i + 3));
+                return;
+            }
+            psp_ret(0x80010018);
+            return;
+        }
+    }
+
     const char *mode = "rb";
     if (flags & PSP_O_TRUNC)                  mode = (flags & PSP_O_RDWR) == PSP_O_RDWR ? "w+b" : "wb";
     else if (flags & PSP_O_APPEND)            mode = "ab";
@@ -431,6 +489,7 @@ static void hle_Open(void) {
     for (int i = 0; i < MAX_FILES; i++) {
         if (g_file[i].used) continue;
         g_file[i].f = f;
+        g_file[i].virt = NULL;
         g_file[i].used = 1;
         snprintf(g_file[i].guest, sizeof g_file[i].guest, "%s", guest);
         psp_ret((uint32_t)(i + 3));   /* 0-2 are reserved for the std streams */
@@ -507,6 +566,7 @@ static void hle_Getstat(void) {
     psp_write32(out, (directory ? 0x1000u : 0x2000u) | (st.st_mode & 0777u));
     psp_write32(out + 4, directory ? 0x10u : 0x20u);
     uint64_t size = (uint64_t)st.st_size;
+    if (regular) { const psp_io_vfile *vf = virt_find(guest); if (vf) size = vf->size; }
     psp_write32(out + 8, (uint32_t)size);
     psp_write32(out + 12, (uint32_t)(size >> 32));
 #ifdef __APPLE__
@@ -605,8 +665,15 @@ static void hle_Read(void) {
 
     pthread_mutex_lock(&g_io_m);
     const int tok = psp_threadman_host_work_begin();   /* the read is host work: the others run */
-    long pos_before = trace_io() ? (long)io_tell(h->f) : 0;
-    size_t got = fread(tmp, 1, size, h->f);
+    long pos_before = trace_io() ? (long)(h->virt ? h->vpos : (uint64_t)io_tell(h->f)) : 0;
+    size_t got;
+    if (h->virt) {
+        int64_t r = h->virt->size > h->vpos ? h->virt->read(h->virt->ctx, h->vpos, tmp, (size_t)(h->virt->size - h->vpos < size ? h->virt->size - h->vpos : size)) : 0;
+        got = r > 0 ? (size_t)r : 0;
+        h->vpos += got;
+    } else {
+        got = fread(tmp, 1, size, h->f);
+    }
     pthread_mutex_unlock(&g_io_m);
     psp_threadman_host_work_end(tok);
     if (trace_io())
@@ -633,6 +700,7 @@ static void hle_Write(void) {
         return;
     }
     if (!h) { psp_ret(0x80020323); return; }
+    if (!h->f) { psp_ret(0x80010009u); return; }   /* raw device or virtual (read-only) file */
 
     uint8_t *tmp = (uint8_t *)malloc(size ? size : 1);
     if (!tmp) { psp_ret(0x80020190); return; }
@@ -675,6 +743,17 @@ static void hle_Lseek(void) {
         pthread_mutex_unlock(&g_io_m);
         psp_cpu.r[PSP_REG_V0] = (uint32_t)lba;
         psp_cpu.r[PSP_REG_V1] = (uint32_t)(lba >> 32);
+        return;
+    }
+
+    if (h->virt) {
+        int64_t base = whence == 1 ? (int64_t)h->vpos : whence == 2 ? (int64_t)h->virt->size : 0;
+        if (base + (int64_t)off < 0) { pthread_mutex_unlock(&g_io_m); psp_ret(0xFFFFFFFFu); return; }
+        h->vpos = (uint64_t)(base + (int64_t)off);
+        const uint64_t pos = h->vpos;
+        pthread_mutex_unlock(&g_io_m);
+        psp_cpu.r[PSP_REG_V0] = (uint32_t)pos;
+        psp_cpu.r[PSP_REG_V1] = (uint32_t)(pos >> 32);
         return;
     }
 

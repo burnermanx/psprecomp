@@ -1024,6 +1024,33 @@ void psp_threadman_yield(void) {
 /* Wait `us` of *host* time with the CPU handed to the other guest threads.
  * Unlike psp_threadman_delay (virtual time, at most REAL_TICK_US of real wait
  * per tick) this really lasts `us`, which is what paces blocking audio. */
+/* Ends every guest thread and joins its host thread (the module is about to be unloaded). Runs on the boot thread, which holds the
+ * baton: each pass hands it over so the others can reach their next park, see `terminated` and unwind. Returns how many would not end. */
+int psp_threadman_shutdown(void) {
+#if PSPRECOMP_REAL_THREADS
+    const uint64_t t0 = mono_us();
+    int live = 0;
+    for (;;) {
+        live = 0;
+        for (int i = 0; i < MAX_THREADS - 1; i++) {
+            psp_thread *t = &g_thread[i];
+            if (!t->host_live) continue;
+            live++;
+            t->terminated = 1;
+            wake_thread(t);
+        }
+        wake_waiters(W_THREAD_END);
+        if (!live || mono_us() - t0 > 5000000u) break;
+        psp_threadman_yield();
+    }
+    for (int i = 0; i < MAX_THREADS - 1; i++)
+        if (!g_thread[i].host_live && g_thread[i].host_joinable) { host_thread_join(g_thread[i].host); g_thread[i].host_joinable = 0; }
+    return live;
+#else
+    return 0;
+#endif
+}
+
 void psp_threadman_sleep_real(uint64_t us) {
     if (!us) return;
 #if PSPRECOMP_REAL_THREADS

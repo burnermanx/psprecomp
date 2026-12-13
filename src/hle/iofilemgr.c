@@ -174,6 +174,14 @@ void psp_io_reset(void) {
         g_file[i].f = NULL;
         g_file[i].raw = 0;
     }
+    for (int i = 0; i < MAX_DIRS; i++) {
+        if (!g_dir[i].used) continue;
+#ifdef _WIN32
+        if (g_dir[i].handle != -1) _findclose(g_dir[i].handle);
+#else
+        if (g_dir[i].dir) closedir(g_dir[i].dir);
+#endif
+    }
     memset(g_dir, 0, sizeof g_dir);
     g_bytes_read = 0;
     if (!g_root[0]) psp_io_set_root(".");

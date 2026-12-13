@@ -292,6 +292,13 @@ void psp_ge_drain(void);
 void psp_ge_set_async(int allowed);
 void psp_threadman_sleep_exact(uint64_t us);  /* virtual time exact, no handover */
 void psp_threadman_set_fps_limit(int fps);
+/* End every guest thread (joined); returns how many would not end. See psp_runtime_shutdown. */
+int  psp_threadman_shutdown(void);
+void psp_display_free(void);
+void psp_ge_shutdown(void);
+/* Shell mode: stop all the runtime's threads, give back the window (psp_window_adopt), GPU, audio and memory, so the library holding
+ * the game can be unloaded. Returns the number of guest threads that would not end. */
+int  psp_runtime_shutdown(void);
 int  psp_threadman_get_fps_limit(void);
 
 /* Interrupt masking is per thread, and the cookie is the previous state --

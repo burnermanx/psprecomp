@@ -42,6 +42,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+#include "vk_wsi.h"
+#include "vk_track.h"
 
 #define FB_W 480
 #define FB_H 272
@@ -664,16 +666,29 @@ static void texdec_work_locked(void) {
     }
 }
 
+/* The helper threads (texture decode, pack loading, upscale) are joined by vk_shutdown(): a game library cannot be unloaded under them. */
+static pthread_t g_aux[24];
+static int g_aux_n;
+static volatile int g_aux_stop;
+static int aux_spawn(void *(*fn)(void *)) {
+    pthread_t t;
+    if (g_aux_n >= (int)(sizeof g_aux / sizeof g_aux[0]) || pthread_create(&t, NULL, fn, NULL) != 0) return -1;
+    g_aux[g_aux_n++] = t;
+    return 0;
+}
+
 static void *texdec_helper(void *arg) {
     (void)arg;
     uint64_t seen = 0;
     pthread_mutex_lock(&g_td.m);
     for (;;) {
-        while (g_td.gen == seen) pthread_cond_wait(&g_td.go, &g_td.m);
+        while (g_td.gen == seen && !g_aux_stop) pthread_cond_wait(&g_td.go, &g_td.m);
+        if (g_aux_stop) break;
         seen = g_td.gen;
         texdec_work_locked();
         if (--g_td.busy == 0) pthread_cond_signal(&g_td.done);
     }
+    pthread_mutex_unlock(&g_td.m);
     return NULL;
 }
 
@@ -693,9 +708,7 @@ static void tex_decode(const psp_draw_state *st, uint32_t *dst, int w, int h) {
     }
     pthread_mutex_lock(&g_td.m);
     while (g_td.n < want) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, texdec_helper, NULL) != 0) break;
-        pthread_detach(t);
+        if (aux_spawn(texdec_helper) != 0) break;
         g_td.n++;
     }
     g_td.st = st; g_td.dst = dst; g_td.w = w; g_td.h = h; g_td.next = 0;
@@ -1354,6 +1367,7 @@ static void *pack_worker(void *arg) {
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
 #endif
     for (;;) {
+        if (g_aux_stop) return NULL;
         pthread_mutex_lock(&g_pack_m);
         int j = -1;
         const int total = g_pj_n + g_pa_n;
@@ -1463,8 +1477,7 @@ static int pack_mark_read(void) {
 
 static void pack_start_threads(int want) {
     for (int i = 0; i < want; i++) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, pack_worker, NULL) == 0) { pthread_detach(t); g_pj_threads++; }
+        if (aux_spawn(pack_worker) == 0) g_pj_threads++;
     }
 }
 
@@ -2088,7 +2101,8 @@ static void *up_worker(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_up_m);
     for (;;) {
-        while (g_up_qn == 0) pthread_cond_wait(&g_up_cv, &g_up_m);
+        while (g_up_qn == 0 && !g_aux_stop) pthread_cond_wait(&g_up_cv, &g_up_m);
+        if (g_aux_stop) break;
         const uint64_t key = g_up_q[0].key;
         uint32_t *src = g_up_q[0].px;
         const int w = g_up_q[0].w, h = g_up_q[0].h;
@@ -2122,6 +2136,7 @@ static void *up_worker(void *arg) {
             else free(out);
         }
     }
+    pthread_mutex_unlock(&g_up_m);
     return NULL;
 }
 
@@ -2153,8 +2168,7 @@ static void up_note(const psp_draw_state *st, uint64_t key) {
         tex_decode(st, px, w, h);
         pthread_mutex_lock(&g_up_m);
         if (!g_up_started) {
-            pthread_t t;
-            if (pthread_create(&t, NULL, up_worker, NULL) == 0) { pthread_detach(t); g_up_started = 1; }
+            if (aux_spawn(up_worker) == 0) g_up_started = 1;
         }
         if (g_up_started && g_up_qn < UP_QUEUE) {
             g_up_q[g_up_qn].key = key; g_up_q[g_up_qn].px = px; g_up_q[g_up_qn].w = w; g_up_q[g_up_qn].h = h;
@@ -3382,6 +3396,7 @@ VkPhysicalDeviceProperties chosen_props;
     return 0;
 }
 
+/* Gives the GPU everything back (the device, the instance, every object): the game may be unloaded afterwards. */
 static void vk_shutdown(void) {
     if (!g_vk_inited) return;
     vk_flush();
@@ -3389,6 +3404,18 @@ static void vk_shutdown(void) {
     pthread_mutex_lock(&g_q_lock);
     vkDeviceWaitIdle(g_dev);
     pthread_mutex_unlock(&g_q_lock);
+    g_aux_stop = 1;
+    pthread_mutex_lock(&g_td.m); pthread_cond_broadcast(&g_td.go); pthread_mutex_unlock(&g_td.m);
+    pthread_mutex_lock(&g_up_m); pthread_cond_broadcast(&g_up_cv); pthread_mutex_unlock(&g_up_m);
+    for (int i = 0; i < g_aux_n; i++) pthread_join(g_aux[i], NULL);
+    g_aux_n = 0;
+    for (int i = 0; i < 2; i++) { free(g_xj[i].v); free(g_xj[i].pv); free(g_xj[i].c); free(g_xj[i].u); memset(&g_xj[i], 0, sizeof g_xj[i]); }
+    free(g_ov_blk); free(g_ov_wht); free(g_ov_prev); g_ov_blk = g_ov_wht = g_ov_prev = NULL;
+    const size_t left = vt_destroy_all(g_dev);
+    vkDestroyDevice(g_dev, NULL);
+    vkDestroyInstance(g_inst, NULL);
+    psp_log("vulkan: shut down (%zu objects were still alive)\n", left);
+    g_dev = NULL; g_inst = NULL;
     g_vk_inited = 0;
 }
 

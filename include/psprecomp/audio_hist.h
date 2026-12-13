@@ -70,6 +70,9 @@ double hist_dBFS(void);
 /* Reset the running counters (blocks, peak extremes, histograms) between traces. */
 void psprecomp_audio_reset(void);
 
+/* Close the audio output (before the module is unloaded). */
+void psprecomp_audio_shutdown(void);
+
 /* Report the non-blocking audio transport over a run to stderr: how many guest
  * audio frames reached the SDL2 queue (g_audio_blocks) and how loud the loudest
  * frame got, referenced to a full-scale int16 (dBFS). Proves the guest's BGM

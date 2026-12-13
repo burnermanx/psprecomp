@@ -27,6 +27,9 @@ static FILE *g_null;
 
 static int truthy(const char *v) { return v && *v && strcmp(v, "0") != 0; }
 
+/* Library mode: the discard stream is a file descriptor of this process. */
+void psp_log_close(void) { if (g_null) { fclose(g_null); g_null = NULL; } }
+
 static void init(void) {
     g_init = 1;
     if (truthy(getenv("EMOTIONALSENSE_LOG")) || truthy(getenv("PSPRECOMP_LOG"))) { g_on = 1; return; }

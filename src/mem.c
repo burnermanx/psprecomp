@@ -236,6 +236,7 @@ int psp_mem_init(void) {
 }
 
 void psp_mem_free(void) {
+    free(g_module); g_module = NULL; g_module_size = 0;
     free(psp_mem.ram);                 /* RAM, VRAM and scratchpad are one block */
     psp_mem.ram = psp_mem.vram = psp_mem.scratch = NULL;
     fast_sync();

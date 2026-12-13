@@ -207,6 +207,12 @@ int psp_display_snapshot(uint32_t *out, uint32_t *seq) {
     }
 }
 
+/* Library mode: the frame copies are heap memory of this process. */
+void psp_display_free(void) {
+    free(g_snap); g_snap = NULL;
+    free(g_tf_prev); g_tf_prev = NULL; g_tf_prev_n = 0;
+}
+
 void psp_display_reset(void) {
     g_fb_addr = 0;
     g_fb_width = 512;

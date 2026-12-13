@@ -971,16 +971,20 @@ static ge_queue *ge_next_locked(void) {
     return q;
 }
 
+static pthread_t g_ge_thr;
+static int g_ge_stop;
+
 static void *ge_thread(void *arg) {
     (void)arg;
     psp_platform_boost_thread("ge");
     pthread_mutex_lock(&g_q_m);
     for (;;) {
+        if (g_ge_stop) break;
         ge_queue *q = ge_next_locked();
         if (!q) {
             g_q_busy = 0;
             pthread_cond_broadcast(&g_q_idle);
-            while (!g_q_busy) pthread_cond_wait(&g_q_work, &g_q_m);
+            while (!g_q_busy && !g_ge_stop) pthread_cond_wait(&g_q_work, &g_q_m);
             continue;
         }
         pthread_mutex_unlock(&g_q_m);
@@ -991,7 +995,19 @@ static void *ge_thread(void *arg) {
         ge_list_ran(q);
         if (!q->used) pthread_cond_broadcast(&g_q_idle);   /* a slot is free */
     }
+    pthread_mutex_unlock(&g_q_m);
     return NULL;
+}
+
+/* Ends the GE thread (a game library cannot be unloaded under it). The guest threads are gone by now. */
+void psp_ge_shutdown(void) {
+    if (g_async <= 0) return;
+    pthread_mutex_lock(&g_q_m);
+    g_ge_stop = 1;
+    pthread_cond_broadcast(&g_q_work);
+    pthread_mutex_unlock(&g_q_m);
+    pthread_join(g_ge_thr, NULL);
+    g_async = 0;
 }
 
 static int ge_async(void) {
@@ -999,9 +1015,7 @@ static int ge_async(void) {
         const char *e = getenv("EMOTIONALSENSE_GE_ASYNC");
         g_async = g_async_allowed && !psp_threadman_clock_virtual() && !(e && e[0] == '0');
         if (g_async) {
-            pthread_t t;
-            if (pthread_create(&t, NULL, ge_thread, NULL) == 0) pthread_detach(t);
-            else g_async = 0;
+            if (pthread_create(&g_ge_thr, NULL, ge_thread, NULL) != 0) g_async = 0;
         }
     }
     return g_async;

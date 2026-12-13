@@ -278,6 +278,21 @@ static int audio_open(void) {
     return ok;
 }
 
+/* Closes the output (SDL waits for a callback in flight): the module is about to be unloaded. */
+void psprecomp_audio_shutdown(void) {
+    pthread_mutex_lock(&g_lock);
+    const SDL_AudioDeviceID d = g_dev;
+    const int opened = g_dev_state != 0;
+    g_dev = 0;
+    g_dev_state = -1;               /* nothing reopens it */
+    pthread_mutex_unlock(&g_lock);
+    if (d) SDL_CloseAudioDevice(d);        /* the callback is over once this returns */
+    if (opened) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    pthread_mutex_lock(&g_lock);
+    for (int c = 0; c < AUDIO_CHANNELS; c++) { free(g_ring[c].buf); g_ring[c].buf = NULL; }
+    pthread_mutex_unlock(&g_lock);
+}
+
 void psp_audio_channel_stop(int channel) {
     if (channel < 0 || channel >= AUDIO_CHANNELS) return;
     pthread_mutex_lock(&g_lock);

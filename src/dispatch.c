@@ -367,6 +367,13 @@ int psp_log_indirect;
 static uint8_t *g_marked;
 static uint32_t g_marked_lo, g_marked_n;
 
+/* Library mode: forget every registered function (nothing of the module runs afterwards). */
+void psp_dispatch_free(void) {
+    free(g_table); g_table = NULL; g_cap = 0; g_count = 0;
+    free(g_marked); g_marked = NULL; g_marked_n = 0;
+}
+
+
 /* Same slot rule as the entry watch, for the same reason: a chain of labels
  * needs more than one observable site, and an address nobody watches is
  * indistinguishable from an address never reached. */

@@ -52,6 +52,12 @@ int psp_window_resolve_start_mode(int explicit_mode, int gamescope, const char *
 /* Nonzero once the user has closed the window. */
 int psp_window_closed(void);
 
+/* Shell mode (round 36, desktop SDL only): use a window the caller made (SDL_Window*, created with SDL_WINDOW_VULKAN for the
+ * Vulkan present) instead of creating one; the window is never destroyed here. psp_window_adopt before psp_window_start,
+ * psp_window_stop at the end: closes the window threads and waits for them, so the code can be unloaded. */
+void psp_window_adopt(void *sdl_window);
+void psp_window_stop(void);
+
 /* Close it from the host (the game's own exit). */
 void psp_window_request_close(void);
 

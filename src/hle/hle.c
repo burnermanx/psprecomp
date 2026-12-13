@@ -4,6 +4,10 @@
 #include "psprecomp/log.h"
 #include "psprecomp/dispatch.h"
 #include "psprecomp/perf.h"
+#include "psprecomp/window.h"
+#include "psprecomp/render.h"
+#include "psprecomp/mem.h"
+#include "psprecomp/audio_hist.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -370,4 +374,21 @@ void psp_hle_init(void) {
     psp_misc_register();
     psp_power_init();
     psp_power_register();
+}
+
+/* Round 36 (a game loaded as a library by a shell): ends every thread the runtime started, gives the window back, frees the GPU, the audio
+ * output and the guest memory. Call from the thread that runs the host loop, once; nothing of the runtime may be called afterwards, and
+ * the library can be unloaded. Returns the number of guest threads that would not end (0 is clean). */
+int psp_runtime_shutdown(void) {
+    const int stuck = psp_threadman_shutdown();
+    psp_ge_shutdown();
+    psp_io_reset();
+    psp_window_stop();
+    psp_render_current()->shutdown();
+    psprecomp_audio_shutdown();
+    psp_mem_free();
+    psp_display_free();
+    psp_dispatch_free();
+    psp_log_close();
+    return stuck;
 }

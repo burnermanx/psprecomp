@@ -248,6 +248,8 @@ int psp_window_start(const char *title, int scale) {
 }
 
 int psp_window_closed(void) { return g_closed != 0; }
+void psp_window_adopt(void *w) { (void)w; }
+void psp_window_stop(void) { g_closed = 1; }
 void psp_window_request_close(void) { InterlockedExchange(&g_closed, 1); }
 int psp_window_take_escape(void) { return 0; }
 int psp_window_set_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
@@ -1250,6 +1252,12 @@ static void hide_libdecor_gtk(void) {
 }
 #endif
 
+/* A window the shell made and keeps (round 36): psp_window_adopt() hands it over; the window thread then neither creates nor
+ * destroys it, and psp_window_stop() waits for the thread, so the game can be unloaded afterwards. */
+static SDL_Window *g_adopt;
+static SDL_Thread *g_wthr;
+void psp_window_adopt(void *sdl_window) { g_adopt = (SDL_Window *)sdl_window; }
+
 static int window_main(void *arg) {
     (void)arg;
     /* Without this Windows reports a scaled size and blurs the nearest-neighbour
@@ -1298,14 +1306,15 @@ static int window_main(void *arg) {
 #else
     const int start_fs = want_fullscreen_at_start();
     const Uint32 wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (start_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-    SDL_Window *win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+    SDL_Window *win = g_adopt ? g_adopt : SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        W * g_scale, H * g_scale, wflags | (want_vk ? SDL_WINDOW_VULKAN : 0));
+    if (g_adopt) want_vk = (SDL_GetWindowFlags(win) & SDL_WINDOW_VULKAN) != 0;
     if (!win && want_vk) {
         psp_log("window: a Vulkan window could not be created (%s); using an ordinary one\n", SDL_GetError());
         want_vk = 0;
         win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W * g_scale, H * g_scale, wflags);
     }
-    if (win && g_icon) {
+    if (win && g_icon && !g_adopt) {
         SDL_Surface *is = SDL_CreateRGBSurfaceWithFormatFrom(g_icon, g_icon_w, g_icon_h, 32, g_icon_w * 4,
                                                              SDL_PIXELFORMAT_RGBA32);
         if (is) { SDL_SetWindowIcon(win, is); SDL_FreeSurface(is); }
@@ -1522,7 +1531,8 @@ static int window_main(void *arg) {
     psp_display_wake();
     SDL_WaitThread(pt, NULL);
     for (int i = 0; i < MAX_PADS; i++) if (gcs[i]) SDL_GameControllerClose(gcs[i]);
-    SDL_DestroyWindow(win);
+    if (g_adopt) SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER);   /* the shell keeps its own reference and the window */
+    else SDL_DestroyWindow(win);
     return 0;
 }
 
@@ -1536,12 +1546,19 @@ int psp_window_start(const char *title, int scale) {
 #endif
     SDL_Thread *t = SDL_CreateThread(window_main, "psp_window", NULL);
     if (!t) return -1;
-    SDL_DetachThread(t);
+    if (g_adopt) g_wthr = t; else SDL_DetachThread(t);
     while (atomic_load(&g_ready) == 0) SDL_Delay(1);  /* the window exists, or failed */
     return atomic_load(&g_ready) == 1 ? 0 : -1;
 }
 
 int psp_window_closed(void) { return atomic_load(&g_closed) != 0; }
+
+/* Closes the window's threads (the present thread goes with the window thread) and returns the adopted window to its owner. */
+void psp_window_stop(void) {
+    atomic_store(&g_closed, 1);
+    psp_display_wake();
+    if (g_wthr) { SDL_WaitThread(g_wthr, NULL); g_wthr = NULL; }
+}
 
 void psp_window_request_close(void) { atomic_store(&g_closed, 1); psp_display_wake(); }
 int psp_window_take_escape(void) { return atomic_exchange(&g_esc, 0); }
@@ -1619,6 +1636,8 @@ void psp_window_set_start_mode(int mode) { (void)mode; }
 void psp_window_set_icon(const unsigned char *rgba, int w, int h) { (void)rgba; (void)w; (void)h; }
 int psp_window_start(const char *title, int scale) { (void)title; (void)scale; return -1; }
 int psp_window_closed(void) { return 0; }
+void psp_window_adopt(void *w) { (void)w; }
+void psp_window_stop(void) {}
 void psp_window_request_close(void) {}
 int psp_window_take_escape(void) { return 0; }
 int psp_window_set_key(const char *a, const char *k) { (void)a; (void)k; return -1; }

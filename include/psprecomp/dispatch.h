@@ -157,6 +157,7 @@ uint32_t psp_dispatch_count(void);
 uint64_t psp_dispatch_misses(void);
 
 void psp_dispatch_reset(void);
+void psp_dispatch_free(void);      /* shell mode: frees the function table at shutdown */
 
 #ifdef __cplusplus
 }

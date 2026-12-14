@@ -693,10 +693,13 @@ static void hold_note_locked(uint64_t us) {
                   (unsigned long long)g_skip_intr, (unsigned long long)g_skip_cb, (unsigned long long)g_skip_call);
 }
 
+static void check_terminated(void);
+
 /* The loop back-edge of generated code, with psp_preempt_req set. */
 void psp_preempt_point(void) {
     __atomic_store_n(&psp_preempt_req, 0, __ATOMIC_RELAXED);
     psp_thread *t = g_tls_me;
+    check_terminated();   /* psp_threadman_shutdown: a thread that computes without calling the firmware leaves here */
     if (!g_preempt_on || !t || g_tls_depth <= 0 || t == &g_thread[MAX_THREADS - 1]) return;
     if (g_tls_intr_depth > 0 || g_cb_delivering || psp_intr_delivering() || psp_host_call_depth() > 1) {
         g_preempt_skips++;
@@ -1041,6 +1044,7 @@ int psp_threadman_shutdown(void) {
         }
         wake_waiters(W_THREAD_END);
         if (!live || mono_us() - t0 > 5000000u) break;
+        __atomic_store_n(&psp_preempt_req, 1, __ATOMIC_RELAXED);   /* the owner may be in a loop that never parks: its next back-edge sees `terminated` */
         psp_threadman_yield();
     }
     for (int i = 0; i < MAX_THREADS - 1; i++)

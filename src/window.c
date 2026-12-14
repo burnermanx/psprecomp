@@ -604,6 +604,7 @@ static psp_overlay_needs_fn g_overlay_needs;
 static psp_overlay_rects_fn g_overlay_rects;
 static psp_overlay_gen_fn g_overlay_gen;
 static uint32_t *g_px_ov;           /* scratch copy the overlay draws on */
+static uint32_t *chk_px;            /* the redraw check's second copy */
 
 /* The overlay as a layer (round 64): when the host gives a generation number (psp_window_set_overlay_gen) and the overlay does not
  * read the frame, what it draws is a function of that number only. Drawn once over black and once over white (the two give the
@@ -1029,7 +1030,7 @@ static int present_main(void *arg) {
                     const uint64_t ov0 = psp_perf_on ? psp_host_mono_us() : 0;
                     const uint64_t ov_gen = g_overlay_gen && !psp_window_overlay_needs_frame() ? g_overlay_gen() : 0;
                     /* a shot with the layer path also draws the overlay the direct way on the same frame and logs how far apart they are */
-                    static int chk_on = -1; static uint32_t *chk_px;
+                    static int chk_on = -1;
                     if (chk_on < 0) chk_on = getenv("EMOTIONALSENSE_OVERLAY_SHOT") != NULL;
                     if (chk_on && ov_gen && !chk_px) chk_px = (uint32_t *)malloc(sizeof g_px);
                     const int chk = chk_on && ov_gen && chk_px;
@@ -1534,6 +1535,7 @@ static int window_main(void *arg) {
     atomic_store(&g_closed, 1);
     psp_display_wake();
     SDL_WaitThread(pt, NULL);
+    free(g_px_ov); g_px_ov = NULL; free(chk_px); chk_px = NULL; free(g_lay); g_lay = NULL; g_lay_w = g_lay_h = 0;   /* a shell runs the game again in this process */
     for (int i = 0; i < MAX_PADS; i++) if (gcs[i]) SDL_GameControllerClose(gcs[i]);
     if (g_adopt) SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER);   /* the shell keeps its own reference and the window */
     else SDL_DestroyWindow(win);

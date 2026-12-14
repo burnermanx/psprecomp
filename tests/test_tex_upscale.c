@@ -33,6 +33,12 @@ int main(void) {
     for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) src[y * 8 + x] = x < 4 ? PX(0, 0, 0, 255) : PX(255, 255, 255, 255);
     CHECK(psp_tex_upscale(src, 8, 8, 4, dst) == 0);
     CHECK((dst[16 * 32] & 0xFF) == 0 && (dst[16 * 32 + 31] & 0xFF) == 255);
+    /* colour key (#FF00FF, what the Color Test discards): the key texels stay the key over their whole footprint and not one pixel
+     * of the art beside them is a mix of it (a purple fringe that escapes the test) */
+    for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) src[y * 8 + x] = x < 4 ? PX(255, 0, 255, 255) : PX(200, 160, 20, 255);
+    CHECK(psp_tex_upscale(src, 8, 8, 4, dst) == 0);
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++)
+        CHECK(dst[y * 32 + x] == (x < 16 ? PX(255, 0, 255, 255) : PX(200, 160, 20, 255)));
     CHECK(psp_tex_upscale(src, 8, 8, 3, dst) == -1);
     CHECK(psp_tex_upscale(src, 0, 8, 4, dst) == -1);
     if (fails) return 1;

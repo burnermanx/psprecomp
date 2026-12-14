@@ -5,6 +5,15 @@ release. Entries v0.1.0 through v0.3.0 were reconstructed from the commit
 history and are dated by when the work landed. No tags existed for them at
 the time, and none were added afterwards.
 
+### Unreleased
+
+- **No purple fringe on colour-keyed draws above 1x** (Vulkan). A draw with the Color Test "not equal" (the key, `#FF00FF`, is
+  discarded) that is filtered (the game's own bilinear, or the sampler forced above 1x) mixed the key into the art beside it; the
+  mix no longer matched the key, passed the test and left a one-pixel purple line along the edge of the DJMAX gold rail. The
+  fragment shader now keeps a sample whose nearest texel is the key as the key and filters the others from the taps that are not
+  the key (`sample_keyed`, `vk_shaders.h` regenerated). The runtime Lanczos upscaler (`psp_tex_upscale`) fills the key texels from
+  their neighbours before filtering and restores them whole afterwards.
+
 ### v0.6.0 — *"Open House"* (November 2026)
 
 - **`sceKernelWaitThreadEnd` on a dormant thread returns at once**, as on the PSP: a thread created and never started (exit

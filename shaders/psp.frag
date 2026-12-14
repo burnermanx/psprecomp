@@ -88,6 +88,32 @@ ivec4 sample_bilinear(vec2 uv) {
     return ivec4(floor(top + (bot - top) * f.y + 0.5));
 }
 
+/* Colour-keyed draw (Color Test "not equal", the key is the colour that is discarded): filtering across the key mixes it into the
+ * art beside it and the mix escapes the test as a purple fringe (above 1x the sample point is no longer a texel centre). So a sample
+ * whose nearest texel is the key stays the key (and is discarded), any other one is filtered from the taps that are not the key. */
+bool is_key(vec4 t) {
+    uint mask = pc.ctest_mask & 0x00FFFFFFu;
+    uint rgb = uint(t.r) | (uint(t.g) << 8) | (uint(t.b) << 16);
+    return (rgb & mask) == ((pc.ctest_ref & 0x00FFFFFFu) & mask);
+}
+
+ivec4 sample_keyed(vec2 uv) {
+    vec4 nr = tapf(wrap_x(int(floor(uv.x))), wrap_y(int(floor(uv.y))));
+    if (is_key(nr)) return ivec4(nr);
+    vec2 p = uv - vec2(0.5);
+    vec2 f0 = floor(p);
+    vec2 f = p - f0;
+    ivec2 i0 = ivec2(f0);
+    int x0 = wrap_x(i0.x), x1 = wrap_x(i0.x + 1);
+    int y0 = wrap_y(i0.y), y1 = wrap_y(i0.y + 1);
+    vec4 c00 = tapf(x0, y0), c10 = tapf(x1, y0), c01 = tapf(x0, y1), c11 = tapf(x1, y1);
+    float w00 = is_key(c00) ? 0.0 : (1.0 - f.x) * (1.0 - f.y);
+    float w10 = is_key(c10) ? 0.0 : f.x * (1.0 - f.y);
+    float w01 = is_key(c01) ? 0.0 : (1.0 - f.x) * f.y;
+    float w11 = is_key(c11) ? 0.0 : f.x * f.y;
+    return ivec4(floor((c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / (w00 + w10 + w01 + w11) + 0.5));
+}
+
 /* Bilinear by the sampler (only above 1x, where the software renderer cannot be the
  * reference). The linear sampler repeats, which for a power-of-two size is the same as
  * `& (w-1)`; clamp is done here by pulling the coordinate to the centres of the edge
@@ -151,6 +177,7 @@ void main() {
         ivec4 t;
         if ((pc.flags & F_MIPS) != 0u)           t = sample_hw(v_uv);
         else if ((pc.flags & F_BILINEAR) == 0u)  t = tap(ivec2(floor(v_uv)));
+        else if ((pc.ctest_ref & 0x80000000u) != 0u && ((pc.ctest_ref >> 24) & 3u) == 3u) t = sample_keyed(v_uv);
         else if ((pc.flags & F_HWLINEAR) != 0u)  t = sample_hw(v_uv);
         else                                     t = sample_bilinear(v_uv);
         outc = clamp(combine(t, c), ivec4(0), ivec4(255));

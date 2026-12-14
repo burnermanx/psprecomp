@@ -4,6 +4,7 @@
 #include "psprecomp/tex_upscale.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,8 +45,54 @@ static void lz_phases(int f, lz_phase *ph) {
     }
 }
 
+/* The colour key of the games' colour-keyed atlases (opaque #FF00FF, discarded by the GE Color Test). Filtering it would mix it into
+ * the art beside it: the mix no longer matches the key and survives the test as a purple fringe. So the key texels are filled from
+ * their neighbours before the filter and put back, whole, over their 4x4 footprint after it. */
+#define KEY_RGBA 0xFFFF00FFu
+#define KEY_PASSES 64
+
+static int upscale_core(const uint32_t *src, int w, int h, int f, uint32_t *dst);
+
 int psp_tex_upscale(const uint32_t *src, int w, int h, int f, uint32_t *dst) {
     if (!src || !dst || w <= 0 || h <= 0 || (f != 2 && f != 4)) return -1;
+    const size_t n = (size_t)w * (size_t)h;
+    size_t keys = 0;
+    for (size_t i = 0; i < n; i++) keys += src[i] == KEY_RGBA;
+    if (keys == 0) return upscale_core(src, w, h, f, dst);
+    uint32_t *fill = malloc(n * sizeof *fill);
+    uint8_t *todo = malloc(n);
+    if (!fill || !todo) { free(fill); free(todo); return -1; }
+    memcpy(fill, src, n * sizeof *fill);
+    for (size_t i = 0; i < n; i++) todo[i] = src[i] == KEY_RGBA;
+    for (int pass = 0; pass < KEY_PASSES && keys; pass++) {   /* leftovers (a texture that is all key) stay as they are */
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            const size_t i = (size_t)y * (size_t)w + (size_t)x;
+            if (!todo[i]) continue;
+            uint32_t sum[4] = {0, 0, 0, 0}; int cnt = 0;
+            const int nb[4][2] = {{x - 1, y}, {x + 1, y}, {x, y - 1}, {x, y + 1}};
+            for (int k = 0; k < 4; k++) {
+                if (nb[k][0] < 0 || nb[k][0] >= w || nb[k][1] < 0 || nb[k][1] >= h) continue;
+                const size_t j = (size_t)nb[k][1] * (size_t)w + (size_t)nb[k][0];
+                if (todo[j]) continue;
+                for (int c = 0; c < 4; c++) sum[c] += CH(fill[j], c);
+                cnt++;
+            }
+            if (!cnt) continue;
+            fill[i] = (sum[0] / cnt) | ((sum[1] / cnt) << 8) | ((sum[2] / cnt) << 16) | ((sum[3] / cnt) << 24);
+            todo[i] = 0; keys--;
+        }
+    }
+    int rc = upscale_core(fill, w, h, f, dst);
+    if (rc == 0) {
+        const int W = w * f;
+        for (int y = 0; y < h * f; y++) for (int x = 0; x < W; x++)
+            if (src[(size_t)(y / f) * (size_t)w + (size_t)(x / f)] == KEY_RGBA) dst[(size_t)y * (size_t)W + (size_t)x] = KEY_RGBA;
+    }
+    free(fill); free(todo);
+    return rc;
+}
+
+static int upscale_core(const uint32_t *src, int w, int h, int f, uint32_t *dst) {
     const int W = w * f, H = h * f;
     float *tmp = malloc((size_t)W * (size_t)h * 4u * sizeof(float));
     float *pre = malloc((size_t)w * 4u * sizeof(float));

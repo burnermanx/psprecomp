@@ -406,12 +406,32 @@ static uint32_t key_trim_for(uint32_t block) {
     return trim;
 }
 
+/* A host asks to drop the next `ms` of one channel's output (a song whose silent lead-in is skipped together with the score clock): the
+ * blocks are consumed unplayed and unpaced, so the game's own decoder runs through them fast. psp_audio_skip_left says how much is still to
+ * drop, so the host can move its own clock when the stream has arrived. Expires after 5 s, so a channel the game does not use does not
+ * keep it for later. */
+static int64_t g_skip_left[AUDIO_CHANNELS];
+static uint64_t g_skip_until_us[AUDIO_CHANNELS];
+static uint64_t skip_now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u; }
+void psp_audio_skip_ms(int channel, int ms) {
+    if (channel < 0 || channel >= AUDIO_CHANNELS) return;
+    g_skip_left[channel] = (int64_t)ms * 44100 / 1000;
+    g_skip_until_us[channel] = skip_now_us() + 5000000u;
+}
+int psp_audio_skip_left(int channel) {
+    if (channel < 0 || channel >= AUDIO_CHANNELS || g_skip_left[channel] <= 0) return 0;
+    if (skip_now_us() > g_skip_until_us[channel]) { g_skip_left[channel] = 0; return 0; }
+    return (int)(g_skip_left[channel] * 1000 / 44100) + 1;
+}
+static int skipping(int ci) { return psp_audio_skip_left(ci) > 0; }
+
 void psp_audio_output(int channel, int leftvol, int rightvol,
                       const int16_t *buf, int samples) {
     if (!buf || samples <= 0) return;
     if (!audio_open()) return;
 
     const int ci = channel < 0 ? 0 : channel >= AUDIO_CHANNELS ? AUDIO_CHANNELS - 1 : channel;
+    if (skipping(ci)) { g_skip_left[ci] -= samples; return; }
     const int lv = scale_vol(leftvol), rv = scale_vol(rightvol);
     uint64_t peak = 0, sum = 0;
 
@@ -531,6 +551,7 @@ void psp_audio_wait(int channel, uint64_t play_us) {
         return;
     }
     if (channel < 0 || channel >= AUDIO_CHANNELS) return;
+    if (skipping(channel)) return;
     if (!device_consuming()) { audio_grid(channel, play_us); return; }
     for (;;) {
         pthread_mutex_lock(&g_lock);

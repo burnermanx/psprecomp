@@ -1309,12 +1309,16 @@ static int window_main(void *arg) {
     SDL_Window *win = g_adopt ? g_adopt : SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        W * g_scale, H * g_scale, wflags | (want_vk ? SDL_WINDOW_VULKAN : 0));
     if (g_adopt) want_vk = (SDL_GetWindowFlags(win) & SDL_WINDOW_VULKAN) != 0;
+    if (g_adopt) {   /* the shell made it plain: the host's start mode, title and icon apply as they would to a window of its own */
+        if (is_fullscreen(win) != start_fs) SDL_SetWindowFullscreen(win, start_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        SDL_SetWindowTitle(win, g_title);
+    }
     if (!win && want_vk) {
         psp_log("window: a Vulkan window could not be created (%s); using an ordinary one\n", SDL_GetError());
         want_vk = 0;
         win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W * g_scale, H * g_scale, wflags);
     }
-    if (win && g_icon && !g_adopt) {
+    if (win && g_icon) {
         SDL_Surface *is = SDL_CreateRGBSurfaceWithFormatFrom(g_icon, g_icon_w, g_icon_h, 32, g_icon_w * 4,
                                                              SDL_PIXELFORMAT_RGBA32);
         if (is) { SDL_SetWindowIcon(win, is); SDL_FreeSurface(is); }

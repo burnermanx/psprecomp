@@ -309,9 +309,28 @@ static void hle_ReadLatch(void) { ctrl_latch(1); }
 static void hle_PeekLatch(void) { ctrl_latch(0); }
 
 /* SceCtrlData: u32 timestamp, u32 buttons, u8 lx, u8 ly, then padding to 16. */
+/* Real firmware: sceCtrlReadBuffer* waits for a sample that has not been read yet, and the sampling cycle is the
+ * vblank, so a loop that reads the pad once per frame is paced by it. Opt-in (psp_ctrl_read_blocks) so a host
+ * that never needed it keeps the old non-blocking read. */
+static int g_ctrl_blocks;
+static uint64_t g_ctrl_read_vb = (uint64_t)-1;
+void psp_ctrl_read_blocks(int on) { g_ctrl_blocks = on; }
+/* Waits on the real vblank timeline, not with psp_threadman_frame_wait: that call advances the shared frame index, so a
+ * second thread calling it per frame would halve the display rate. */
+static void ctrl_wait_sample(void) {
+    if (!g_ctrl_blocks) return;
+    uint64_t cur = psp_vblank_index();
+    for (int i = 0; cur == g_ctrl_read_vb && i < 100; i++) {   /* at most ~100 ms: never a deadlock if the clock stops */
+        psp_threadman_sleep_real(1000);
+        cur = psp_vblank_index();
+    }
+    g_ctrl_read_vb = cur;
+}
+
 static void hle_ReadBufferPositive(void) {
     uint32_t buf = psp_arg(0), count = psp_arg(1);
     if (!count) count = 1;
+    ctrl_wait_sample();
     ctrl_lock();
     uint32_t btns = g_buttons, tr = g_triggers;
     uint8_t ax = g_analog_x, ay = g_analog_y;

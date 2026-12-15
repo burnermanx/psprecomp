@@ -242,6 +242,9 @@ void psp_ctrl_set_trigger_hook(int (*as_stick_now)(void));
  * it changes, a circle or cross that is held at that moment stays masked until
  * it is released, so a key held for one meaning never arrives as the other.
  * enabled == 0 leaves the buttons exactly as the host delivered them. */
+/* sceCtrlReadBufferPositive waits for the next vblank sample when the previous read already took this one (the
+ * firmware's behaviour; default off). */
+void psp_ctrl_read_blocks(int on);
 void psp_ctrl_set_face_swap(int enabled, int (*swap_now)(void));
 /* A host filter on the buttons the game is about to read (after the circle/cross
  * swap, so cross is the game's cancel in menus). It is called once per

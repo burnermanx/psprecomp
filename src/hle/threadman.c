@@ -992,7 +992,8 @@ static void boot_record(void) {
 /* EMOTIONALSENSE_HOST_TICK_US=<us> (experimental, off by default, 400..5000): how long the
  * host's main loop really waits between its hooks (the game host's per-slice
  * work: speed, buttons, fever, score). Default is the 400 us tick, about 2,100
- * wakeups a second. See min_delay_us for the reason this exists. */
+ * wakeups a second. See min_delay_us for the reason this exists. The Metro host
+ * sets 2000 for itself (game/host.c), leaving the P3 on the old default. */
 static uint64_t host_tick_us(void) {
     static int init;
     static uint64_t v = REAL_TICK_US;

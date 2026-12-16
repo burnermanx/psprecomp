@@ -953,6 +953,12 @@ static int present_direct(void) {
 static int present_main(void *arg) {
     (void)arg;
     SDL_Window *win = g_win;
+    if (!strcmp(psp_render_current()->name, "null")) {
+        /* Nothing is drawn: skip the SDL renderer and the per-frame texture copy/present (only the window's input loop runs). */
+        atomic_store(&g_present_state, 1);
+        while (!atomic_load(&g_closed)) SDL_Delay(16);
+        return 0;
+    }
     if (g_vk_window) {
         /* A Vulkan window: the renderer starts after the window and says whether it can present on it. */
         atomic_store(&g_present_state, 1);
@@ -1552,7 +1558,7 @@ int psp_window_start(const char *title, int scale) {
 #endif
     SDL_Thread *t = SDL_CreateThread(window_main, "psp_window", NULL);
     if (!t) return -1;
-    if (g_adopt) g_wthr = t; else SDL_DetachThread(t);
+    g_wthr = t;   /* always join: an unadopted window's present/input threads must end before the game library is unloaded */
     while (atomic_load(&g_ready) == 0) SDL_Delay(1);  /* the window exists, or failed */
     return atomic_load(&g_ready) == 1 ? 0 : -1;
 }

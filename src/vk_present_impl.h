@@ -66,6 +66,7 @@ static int              g_ov_wrn;
 static int              g_ov_wr[8][4];
 static int              g_ov_upl_n;           /* this frame's upload: 0 the whole layer, else these rectangles of g_ov_wr */
 static uint32_t        *g_ov_out;                        /* what dp_overlay decided to show */
+static int              g_ov_bbox[4];                    /* frame pixels that can be non-transparent in the layer */
 
 static VkBuffer         g_rb_buf;             /* the presenter's read-back of the front image */
 static VkDeviceMemory   g_rb_mem;
@@ -947,6 +948,20 @@ static int dp_overlay_decide(int *fresh) {
         out = g_ov_wht;
     }
     g_ov_out = out;
+    {   /* Only this part of the layer can draw: scissoring the full-screen pass to it saves filling the rest. */
+        int x0 = VW, y0 = VH, x1 = 0, y1 = 0;
+        for (int y = 0; y < VH; y++) {
+            const uint32_t *row = out + (size_t)y * (size_t)VW;
+            for (int x = 0; x < VW; x++) if (row[x] >> 24) {
+                if (x < x0) x0 = x;
+                if (x + 1 > x1) x1 = x + 1;
+                if (y < y0) y0 = y;
+                if (y + 1 > y1) y1 = y + 1;
+            }
+        }
+        if (x1 <= x0 || y1 <= y0 || getenv("EMOTIONALSENSE_OVERLAY_FULL")) { x0 = y0 = 0; x1 = VW; y1 = VH; }   /* env: A/B / rollback */
+        g_ov_bbox[0] = x0; g_ov_bbox[1] = y0; g_ov_bbox[2] = x1; g_ov_bbox[3] = y1;
+    }
     if (!g_ov_prev_on || memcmp(g_ov_prev, out, n * 4) != 0) *fresh = 1;     /* g_ov_prev is updated once it is queued */
     return 1;
 }
@@ -1379,7 +1394,17 @@ static int dp_present_locked(int refit, float phi) {
         vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dp_pipe);
         VkViewport vp = { 0.f, 0.f, (float)ew, (float)eh, 0.f, 1.f };
-        VkRect2D sc = { { 0, 0 }, g_dp_ext };
+        /* Blending is premultiplied: transparent pixels add nothing, so only the layer's non-empty box needs shading. */
+        int bx0 = dx + (int)floorf((float)g_ov_bbox[0] * (float)dw / (float)VW) - 2;
+        int by0 = dy + (int)floorf((float)g_ov_bbox[1] * (float)dh / (float)VH) - 2;
+        int bx1 = dx + (int)ceilf((float)g_ov_bbox[2] * (float)dw / (float)VW) + 2;
+        int by1 = dy + (int)ceilf((float)g_ov_bbox[3] * (float)dh / (float)VH) + 2;
+        if (bx0 < 0) bx0 = 0;
+        if (by0 < 0) by0 = 0;
+        if (bx1 > (int)g_dp_ext.width) bx1 = (int)g_dp_ext.width;
+        if (by1 > (int)g_dp_ext.height) by1 = (int)g_dp_ext.height;
+        if (bx1 <= bx0 || by1 <= by0) { bx0 = 0; by0 = 0; bx1 = (int)g_dp_ext.width; by1 = (int)g_dp_ext.height; }
+        VkRect2D sc = { { bx0, by0 }, { (uint32_t)(bx1 - bx0), (uint32_t)(by1 - by0) } };
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &sc);
         const float rect[4] = { 2.f * (float)dx / (float)ew - 1.f, 2.f * (float)dy / (float)eh - 1.f,

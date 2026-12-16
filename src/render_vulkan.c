@@ -2376,14 +2376,19 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
 
     uint32_t bytes_needed = pack && plev == pack->levels ? (uint32_t)pack->bytes : (uint32_t)up_w * (uint32_t)up_h * 4u;   /* level 0 of an RGBA file when the levels are dropped */
     const uint32_t al = pfmt != PSP_TEXFMT_RGBA ? 15u : 3u;       /* a block copy starts on a multiple of the 16-byte block */
+
+    /* Allocate the slot before sizing the staging area: alloc_tex_slot may flush the batch and move the cursor. */
+    int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h, pfmt, plev);
+    if (slot < 0) return g_dummy_white_slot;
     uint32_t aligned_off = (g_tex_staging_off + al) & ~al;
     if (aligned_off + bytes_needed > g_tex_cap || g_num_tex_uploads >= MAX_TEX_UPLOADS) {
         vk_flush();
         aligned_off = (g_tex_staging_off + al) & ~al;
     }
-
-    int slot = match_same_geom >= 0 ? match_same_geom : alloc_tex_slot(up_w, up_h, pfmt, plev);
-    if (slot < 0) return g_dummy_white_slot;
+    if (aligned_off + bytes_needed > g_tex_cap) {   /* the slot cannot hold it (e.g. a texture larger than the staging slot) */
+        psp_log("vulkan: texture upload of %u bytes does not fit the staging slot (%u); keeping the original\n", bytes_needed, g_tex_cap);
+        return g_dummy_white_slot;
+    }
 
     /* Decode texture into staging buffer */
     uint32_t *dst = (uint32_t *)(g_tex_staging_ptr + aligned_off);
@@ -3429,7 +3434,10 @@ static void vk_flush(void) {
     if (!g_vk_inited || g_num_cmds == 0 || !g_fb_addr || !g_fb_stride) {
         g_num_cmds = 0;
         g_vbo_count = 0;
-        if (g_num_tex_uploads == 0) g_tex_staging_off = 0;
+        /* Without draw commands their uploads are never submitted; keeping them leaves g_tex_staging_off past
+         * g_tex_cap after the next check, and a later (large) upload writes past the staging slot. */
+        g_num_tex_uploads = 0;
+        g_tex_staging_off = 0;
         g_batch_has_z = 0;
         g_batch_zwrite = 0;
         g_batch_zaddr = 0;

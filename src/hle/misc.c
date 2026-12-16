@@ -235,6 +235,7 @@ typedef struct {
 } script_entry;
 static script_entry g_script[SCRIPT_MAX];
 static int g_script_n;
+static int g_script_init;
 static uint32_t g_scene_last;
 static uint32_t g_scene_count[256];
 
@@ -335,8 +336,7 @@ static void hle_ReadBufferPositive(void) {
     uint32_t btns = g_buttons, tr = g_triggers;
     uint8_t ax = g_analog_x, ay = g_analog_y;
     ctrl_unlock();
-    static int script_init;
-    if (!script_init) { script_init = 1; script_load(); }
+    if (!g_script_init) { g_script_init = 1; script_load(); }
     if (g_script_n) {
         uint64_t vb = psp_display_vblanks();
         uint32_t scene = psp_scene_now();
@@ -627,6 +627,17 @@ void psp_misc_reset(void) {
     ctrl_unlock();
     memset(g_audio, 0, sizeof g_audio);
     g_audio_blocks = 0;
+    /* State that must not survive a second run in the same process (library mode). */
+    g_ctrl_blocks = 0;
+    g_ctrl_read_vb = (uint64_t)-1;
+    g_swap_enabled = 0;
+    g_swap_now = NULL;
+    g_trigger_hook = NULL;
+    g_ctrl_filter = NULL;
+    g_script_n = 0;
+    g_script_init = 0;
+    g_scene_last = 0;
+    memset(g_scene_count, 0, sizeof g_scene_count);
 }
 
 void psp_misc_init(void) { psp_misc_reset(); }

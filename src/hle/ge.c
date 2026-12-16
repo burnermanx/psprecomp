@@ -1032,7 +1032,14 @@ static void ge_wait_idle_locked(void) {
     while (g_q_busy) pthread_cond_wait(&g_q_idle, &g_q_m);
 }
 
-void psp_ge_set_async(int allowed) { g_async_allowed = allowed != 0; }
+void psp_ge_set_async(int allowed) {
+    g_async_allowed = allowed != 0;
+    if (allowed && g_async == 0) {   /* psp_ge_shutdown set it to 0: re-arm for the next run in this process */
+        g_async = -1;
+        g_ge_stop = 0;
+        g_q_busy = 0;
+    }
+}
 
 void psp_ge_drain(void) {
     if (g_async <= 0) return;

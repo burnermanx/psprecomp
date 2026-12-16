@@ -254,6 +254,8 @@ uint64_t psp_audio_blocks(void);
 /* Drops the next `ms` of one channel's output (unplayed, unpaced), at most for 5 s; psp_audio_skip_left = ms still to drop (0 = done). See audio_hist.c. */
 void psp_audio_skip_ms(int channel, int ms);
 int psp_audio_skip_left(int channel);
+/* 1 after the 5 s cap expired without the channel consuming the rest of the skip. */
+int psp_audio_skip_expired(int channel);
 void psp_audio_output(int channel, int leftvol, int rightvol, const int16_t *buf, int samples);
 /* The guest released a channel: let its ring drain and retire it without
  * counting the tail as an underrun. */

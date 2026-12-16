@@ -200,6 +200,8 @@ const char *psp_io_root(void) { return g_root; }
 void psp_io_escape_name(const char *in, char *out, size_t cap) { escape_name(in, out, cap); }
 
 void psp_io_reset(void) {
+    memset(g_virt, 0, sizeof g_virt);
+    g_overlay_guest[0] = g_overlay_host[0] = '\0';
     for (int i = 0; i < MAX_FILES; i++) {
         if (g_file[i].used && g_file[i].f) fclose(g_file[i].f);
         g_file[i].used = 0;

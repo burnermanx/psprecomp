@@ -356,6 +356,7 @@ static void miss_context(void) { psp_trace_dump(); psp_hle_dump_recent(psp_log_s
 
 void psp_hle_init(void) {
     psp_set_miss_context(miss_context);
+    psprecomp_audio_reset();
     psp_sysmem_init();
     psp_sysmem_register();
     psp_threadman_init();
@@ -381,6 +382,7 @@ void psp_hle_init(void) {
  * the library can be unloaded. Returns the number of guest threads that would not end (0 is clean). */
 int psp_runtime_shutdown(void) {
     const int stuck = psp_threadman_shutdown();
+    if (stuck) return stuck;   /* never free the runtime under live guest threads */
     psp_ge_shutdown();
     psp_io_reset();
     psp_window_stop();

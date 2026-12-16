@@ -54,6 +54,7 @@
 static int g_scale = 1;
 static int g_aa = 1;                 /* supersampling factor: shown reduced by this much (psp_render_aa) */
 static uint32_t *g_aa_px;            /* the reduced frame, for the copy path and captures */
+static uint32_t *g_rs;               /* scratch rows of the box filter */
 /* Native resolution (psp_render_native_w/h, round 42b): the target is the size of the output's picture, not a whole
  * multiple of the frame; vertices reach it through the clip space already, only the scissors and the overlay
  * rectangles need the factors (g_fx, g_fy). g_scale then is the whole number above, for the decisions that ask "above 1x?". */
@@ -3398,6 +3399,9 @@ VkPhysicalDeviceProperties chosen_props;
 
 /* Gives the GPU everything back (the device, the instance, every object): the game may be unloaded afterwards. */
 static void vk_shutdown(void) {
+    free(g_bga.cur); free(g_bga.prev); g_bga.cur = g_bga.prev = NULL; g_bga.valid = 0;
+    free(g_aa_px); g_aa_px = NULL;
+    free(g_rs); g_rs = NULL;
     if (!g_vk_inited) return;
     vk_flush();
     dp_shutdown();
@@ -4325,8 +4329,8 @@ static int vk_frame(const uint32_t **px, int *w, int *h) {
         const int ow = VW / a, oh = VH / a, sh = a == 4 ? 4 : 2;
         const uint32_t M = 0x00FF00FFu, rnd = (uint32_t)(a * a / 2) * 0x00010001u;
         if (!g_aa_px) g_aa_px = (uint32_t *)malloc((size_t)(VW / 2) * (VH / 2) * 4u);
-        static uint32_t *rs;
-        if (!rs) rs = (uint32_t *)malloc((size_t)VW * 2u * sizeof *rs);
+        uint32_t *rs = g_rs;
+        if (!rs) rs = g_rs = (uint32_t *)malloc((size_t)VW * 2u * sizeof *rs);
         if (!g_aa_px || !rs) return -1;
         uint32_t *ra = rs, *rb = rs + VW;
         for (int y = 0; y < oh; y++) {

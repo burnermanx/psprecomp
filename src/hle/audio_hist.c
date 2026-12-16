@@ -75,6 +75,9 @@ static audio_ring g_ring[AUDIO_CHANNELS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static SDL_AudioDeviceID g_dev;
 static int g_dev_state;         /* 0 untried, 1 ok, -1 failed */
+static int64_t g_skip_left[AUDIO_CHANNELS];
+static uint64_t g_skip_until_us[AUDIO_CHANNELS];
+static int g_skip_aborted[AUDIO_CHANNELS];
 static int g_dev_samples = 1024;
 static uint32_t g_target;       /* common prefill for every channel, frames */
 
@@ -297,6 +300,8 @@ void psp_audio_channel_stop(int channel) {
     if (channel < 0 || channel >= AUDIO_CHANNELS) return;
     pthread_mutex_lock(&g_lock);
     audio_ring *r = &g_ring[channel];
+    g_skip_left[channel] = 0;
+    g_skip_aborted[channel] = 0;
     r->stopping = 1;
     if (r->count == 0) {
         r->active = 0;
@@ -307,6 +312,8 @@ void psp_audio_channel_stop(int channel) {
 
 void psprecomp_audio_reset(void) {
     pthread_mutex_lock(&g_lock);
+    g_dev = 0;
+    g_dev_state = 0;
     for (int c = 0; c < AUDIO_CHANNELS; c++) {
         audio_ring *r = &g_ring[c];
         r->head = r->tail = r->count = 0;
@@ -322,6 +329,8 @@ void psprecomp_audio_reset(void) {
         g_cb_min[c] = g_cb_max[c] = g_cb_n[c] = 0;
         g_underruns_play[c] = g_underruns_other[c] = 0;
         g_due_us[c] = 0;
+        g_skip_left[c] = 0;
+        g_skip_aborted[c] = 0;
     }
     g_last_cb_us = 0;
     g_last_report_us = 0;
@@ -410,28 +419,29 @@ static uint32_t key_trim_for(uint32_t block) {
  * blocks are consumed unplayed and unpaced, so the game's own decoder runs through them fast. psp_audio_skip_left says how much is still to
  * drop, so the host can move its own clock when the stream has arrived. Expires after 5 s, so a channel the game does not use does not
  * keep it for later. */
-static int64_t g_skip_left[AUDIO_CHANNELS];
-static uint64_t g_skip_until_us[AUDIO_CHANNELS];
 static uint64_t skip_now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u; }
 void psp_audio_skip_ms(int channel, int ms) {
     if (channel < 0 || channel >= AUDIO_CHANNELS) return;
     g_skip_left[channel] = (int64_t)ms * 44100 / 1000;
     g_skip_until_us[channel] = skip_now_us() + 5000000u;
+    g_skip_aborted[channel] = 0;
 }
 int psp_audio_skip_left(int channel) {
     if (channel < 0 || channel >= AUDIO_CHANNELS || g_skip_left[channel] <= 0) return 0;
-    if (skip_now_us() > g_skip_until_us[channel]) { g_skip_left[channel] = 0; return 0; }
+    if (skip_now_us() > g_skip_until_us[channel]) { g_skip_left[channel] = 0; g_skip_aborted[channel] = 1; return 0; }
     return (int)(g_skip_left[channel] * 1000 / 44100) + 1;
+}
+int psp_audio_skip_expired(int channel) {
+    return channel >= 0 && channel < AUDIO_CHANNELS ? g_skip_aborted[channel] : 0;
 }
 static int skipping(int ci) { return psp_audio_skip_left(ci) > 0; }
 
 void psp_audio_output(int channel, int leftvol, int rightvol,
                       const int16_t *buf, int samples) {
     if (!buf || samples <= 0) return;
-    if (!audio_open()) return;
-
     const int ci = channel < 0 ? 0 : channel >= AUDIO_CHANNELS ? AUDIO_CHANNELS - 1 : channel;
     if (skipping(ci)) { g_skip_left[ci] -= samples; return; }
+    if (!audio_open()) return;
     const int lv = scale_vol(leftvol), rv = scale_vol(rightvol);
     uint64_t peak = 0, sum = 0;
 
@@ -543,6 +553,7 @@ static void audio_grid(int ch, uint64_t play_us) {
 }
 
 void psp_audio_wait(int channel, uint64_t play_us) {
+    if (channel >= 0 && channel < AUDIO_CHANNELS && skipping(channel)) return;
     if (psp_threadman_clock_virtual()) {
         /* Deterministic runs cannot pace against the device: how much audio is
          * queued would differ from run to run. The frame wait owns the virtual
@@ -551,7 +562,6 @@ void psp_audio_wait(int channel, uint64_t play_us) {
         return;
     }
     if (channel < 0 || channel >= AUDIO_CHANNELS) return;
-    if (skipping(channel)) return;
     if (!device_consuming()) { audio_grid(channel, play_us); return; }
     for (;;) {
         pthread_mutex_lock(&g_lock);

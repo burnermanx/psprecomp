@@ -9,6 +9,13 @@ static char out[256];
 static const char *key(const char *a) { psp_window_key_name(a, out, sizeof out); return out; }
 int main(void) {
     uint8_t ks[SDL_NUM_SCANCODES]; int sd; uint32_t trig;
+    /* SDL only fills its keymap after the video subsystem is initialized; the
+     * dummy driver keeps this test headless. */
+    SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "keymap: SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
     psp_window_keymap_reset();
     REQUIRE(!strcmp(key("cross"), "z") && !strcmp(key("start"), "Return") && !strcmp(key("trigger_left"), "none"));
     psp_window_get_keymap(out, sizeof out); REQUIRE(!*out);
@@ -46,5 +53,6 @@ int main(void) {
     REQUIRE(!strcmp(key("start"), "Space") && !strcmp(key("cross"), "z"));   /* reset first: spec replaces */
     psp_window_keymap_reset();
     puts("keymap: ok");
+    SDL_Quit();
     return 0;
 }

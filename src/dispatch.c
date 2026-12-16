@@ -272,7 +272,11 @@ void psp_call_from_host(uint32_t addr) {
 #  define CALL_FRAME_NOINLINE
 #endif
 
+static psp_guest_call_hook_fn g_guest_call_hook;
+void psp_set_guest_call_hook(psp_guest_call_hook_fn hook) { g_guest_call_hook = hook; }
+
 CALL_FRAME_NOINLINE void psp_call_guest_fn(psp_fn_t fn, uint32_t return_site) {
+    if (g_guest_call_hook && g_guest_call_hook(fn, return_site)) return;
     psp_frame f = { return_site, psp_cpu.frame };
     psp_cpu.frame = &f;
     fn();

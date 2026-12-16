@@ -54,6 +54,10 @@ void psp_preempt_point(void);
  * link registers and propagates any nonzero unwind after this returns.
  * Direct calls preserve their no-lookup behavior; fn must be non-NULL. */
 void psp_call_guest_fn(psp_fn_t fn, uint32_t return_site);
+/* Optional host interception of generated cross-TU calls (fn/return_site); return 1 when handled (the hook sets
+ * psp_cpu.r[V0] and any other guest state the callee would). Installed by the game, NULL in other hosts. */
+typedef int (*psp_guest_call_hook_fn)(psp_fn_t fn, uint32_t return_site);
+void psp_set_guest_call_hook(psp_guest_call_hook_fn hook);
 void psp_call_guest_addr(uint32_t addr, uint32_t return_site);
 
 /* What a `jr $ra` to `ra` is. On the hardware it is just a jump; recompiled,

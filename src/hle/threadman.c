@@ -1158,6 +1158,7 @@ uint64_t psp_threadman_parks(void)    { return g_parks; }
 uint64_t psp_threadman_vtime_us(void) { return g_vtime_us; }
 int psp_threadman_clock_virtual(void) { return g_clock_virtual; }
 uint32_t psp_threadman_current_uid(void) { return g_tls_me ? g_tls_me->uid : 0; }
+const char *psp_threadman_current_name(void) { return g_tls_me ? g_tls_me->name : ""; }
 /* Parks after which another thread had run -- either it took the CPU while this
  * one was parked, or the park waited for it before taking the CPU back -- and
  * the parks that gave up before the thread they waited for was scheduled. The
@@ -1638,9 +1639,28 @@ static uint64_t min_delay_us(void) {
     return v;
 }
 
+/* The stream feeder polls for data with sceKernelDelayThread(100 us); between songs it parks for 100 or 10 ms,
+ * and the MainGame/Result load waits for the next poll. Cap only its long sleeps so it wakes when the data is
+ * ready; the feeder's own logic still runs, and the guest clock still sees the requested time only for its polls. */
+static uint64_t stream_poll_us_cfg(void) {
+    static int init;
+    static uint64_t v = 1000;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("EMOTIONALSENSE_STREAM_POLL_US");
+        if (e && *e) { unsigned long n = strtoul(e, NULL, 10); if (n <= 5000) v = n; }
+    }
+    return v;
+}
+
 static void hle_DelayThread(void) {
     /* The guest clock is real now, so a delay has to cost real time too. */
     uint64_t us = psp_arg(0), floor = min_delay_us();
+    const char *name = psp_threadman_current_name();
+    if (name && !strncmp(name, "stream_sound_poll", 17)) {
+        const uint64_t cap = stream_poll_us_cfg();
+        if (cap && us > cap) us = cap;
+    }
     psp_threadman_sleep_real(us && us < floor ? floor : us);
     deliver_tick();
     psp_ret(SCE_KERNEL_ERROR_OK);

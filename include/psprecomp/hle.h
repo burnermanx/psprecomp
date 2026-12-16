@@ -341,6 +341,7 @@ uint64_t psp_clock_us(void);
 /* The real vblank count, for the once-per-vblank interrupt. */
 uint64_t psp_vblank_index(void);
 uint32_t psp_threadman_current_uid(void);
+const char *psp_threadman_current_name(void);
 /* Parks after which another thread had run (so the CPU really was handed over),
  * and the ones that gave up before the thread they waited for was scheduled.
  * See the handover in src/hle/threadman.c. */

@@ -1020,6 +1020,8 @@ test_disc_lba_file();
     test_unimplemented_logging();
     test_sub_interrupts();
     test_callbacks();
+    CHECK(psp_hle_get(0x440CA7D8u) != NULL, "psp_hle_get finds __sceSasSetVolume");
+    CHECK(psp_hle_get(0xDEADBEEFu) == NULL, "psp_hle_get returns NULL for missing NID");
 
     psp_mem_free();
 

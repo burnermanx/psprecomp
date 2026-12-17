@@ -138,6 +138,12 @@ const char *psp_hle_name(uint32_t nid) {
     return NULL;
 }
 
+psp_hle_fn psp_hle_get(uint32_t nid) {
+    for (int i = 0; i < g_count; i++)
+        if (g_entry[i].nid == nid) return g_fn[i];
+    return NULL;
+}
+
 int psp_hle_count(void) { return g_count; }
 
 const psp_hle_entry *psp_hle_entries(int *count) {

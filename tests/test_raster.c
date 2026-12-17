@@ -36,6 +36,7 @@ static int failures;
 #define TEX    0x08820000u
 #define CLUT   0x08830000u
 #define TEXLIN 0x08840000u
+#define TEX2   0x08850000u
 
 /* VTYPE: 8888 colour, 16-bit position, through mode. */
 #define VTYPE_2D  ((7u << 2) | (2u << 7) | (1u << 23))
@@ -324,7 +325,7 @@ static void tvertex(int idx, int x, int y, int u, int v, uint32_t rgba) {
 
 /* A list with a texture bound: `fmt` at TEX, w x h (powers of two), buffer
  * width w, modulate with texture alpha. */
-static void begin_tex_list(int fmt, int logw, int logh, int swizzle) {
+static void begin_tex_list_at(uint32_t tex, int fmt, int logw, int logh, int swizzle) {
     g_pc = 0;
     cmd(0x10, (VERTS >> 8) & 0xFF0000);
     cmd(0x9C, FB & 0xFFFFFF);
@@ -332,12 +333,15 @@ static void begin_tex_list(int fmt, int logw, int logh, int swizzle) {
     cmd(0x12, VTYPE_TEX);
     cmd(0x01, VERTS & 0xFFFFFF);
     cmd(0x1E, 1);                                  /* TME */
-    cmd(0xA0, TEX & 0xFFFFFF);                     /* TBP0 */
-    cmd(0xA8, ((TEX >> 8) & 0xFF0000) | (1u << logw)); /* TBW0 */
+    cmd(0xA0, tex & 0xFFFFFF);                     /* TBP0 */
+    cmd(0xA8, ((tex >> 8) & 0xFF0000) | (1u << logw)); /* TBW0 */
     cmd(0xB8, ((uint32_t)logh << 8) | (uint32_t)logw); /* TSIZE0 */
     cmd(0xC3, (uint32_t)fmt);                      /* TPSM */
     cmd(0xC2, (uint32_t)swizzle);                  /* TMODE */
     cmd(0xC9, 1u << 8);                            /* TFUNC modulate, RGBA */
+}
+static void begin_tex_list(int fmt, int logw, int logh, int swizzle) {
+    begin_tex_list_at(TEX, fmt, logw, logh, swizzle);
 }
 
 /* An 8888 4x4 texture whose texel (x, y) is 0xFF0000xy-ish: unique per texel,
@@ -418,6 +422,39 @@ static void test_texfilter_bilinear(void) {
     CHECK(a > 185 && a < 197, "bilinear at u=0.25 should be ~191: %d", a);
     CHECK(b > 58 && b < 70, "bilinear at u=1.25 should be ~64: %d", b);
     CHECK((pixel(10, 10) >> 24) == 0xFF, "bilinear keeps alpha: 0x%08X", pixel(10, 10));
+}
+
+/* A draw that resolves its texture but emits no vertex (a one-vertex sprite)
+ * queues the upload and commits the cache slot, then the empty flush drops the
+ * upload. Drawing the same texture for real must re-upload it, not hit the stale
+ * slot and sample an image that was never written (the CE/BS post-song glitch). */
+static void test_vulkan_texture_upload_not_lost(void) {
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+            psp_write32(TEX2 + (uint32_t)(y * 4 + x) * 4, texel_id(x, y));
+
+    /* Degenerate textured sprite: resolve queues the upload, then no vertex is
+     * emitted, and the FINISH flushes an empty batch that drops it. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list_at(TEX2, 3, 2, 2, 0);
+    tvertex(0, 10, 10, 0, 0, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 1);                  /* sprites, one vertex: nothing emitted */
+    end_list();
+
+    /* The same texture drawn for real: the dropped upload must not leave a stale
+     * cache identity that skips the re-upload. */
+    psp_ge_reset();
+    clear_fb();
+    begin_tex_list_at(TEX2, 3, 2, 2, 0);
+    tvertex(0, 10, 20, 0, 0, 0xFFFFFFFFu);
+    tvertex(1, 14, 24, 4, 4, 0xFFFFFFFFu);
+    cmd(0x04, (6u << 16) | 2);
+    end_list();
+    CHECK(pixel(10, 20) == texel_id(0, 0), "re-uploaded after a dropped upload: 0x%08X (want 0x%08X)",
+          pixel(10, 20), texel_id(0, 0));
+    CHECK(pixel(13, 23) == texel_id(3, 3), "re-uploaded after a dropped upload: 0x%08X (want 0x%08X)",
+          pixel(13, 23), texel_id(3, 3));
 }
 
 /* Swizzle by moving blocks in storage order, independent of the renderer's
@@ -965,6 +1002,7 @@ int main(void) {
         test_coverage_is_at_pixel_centres();
         test_vertex_flow();
         test_lighting();
+        test_vulkan_texture_upload_not_lost();
         psp_render_current()->shutdown();
         psp_render_select("software");
     }

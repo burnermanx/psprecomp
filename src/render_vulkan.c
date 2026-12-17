@@ -3435,7 +3435,11 @@ static void vk_flush(void) {
         g_num_cmds = 0;
         g_vbo_count = 0;
         /* Without draw commands their uploads are never submitted; keeping them leaves g_tex_staging_off past
-         * g_tex_cap after the next check, and a later (large) upload writes past the staging slot. */
+         * g_tex_cap after the next check, and a later (large) upload writes past the staging slot. resolve_texture()
+         * already committed each slot's identity before queuing the upload, though: invalidate it too, or a later
+         * draw matching that identity gets a false cache hit on a slot whose pixels were never actually written. */
+        for (int i = 0; i < g_num_tex_uploads; i++)
+            g_tex_cache[g_tex_uploads[i].tex_slot].tex_addr = 0xFFFFFFFFu;
         g_num_tex_uploads = 0;
         g_tex_staging_off = 0;
         g_batch_has_z = 0;

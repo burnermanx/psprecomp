@@ -72,6 +72,8 @@ typedef struct {
 } audio_ring;
 
 static audio_ring g_ring[AUDIO_CHANNELS];
+static audio_ring g_host_ring;
+static int g_host_override;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static SDL_AudioDeviceID g_dev;
 static int g_dev_state;         /* 0 untried, 1 ok, -1 failed */
@@ -193,6 +195,19 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             g_cb_n[ch]++;
         }
     }
+    if (g_host_override) {
+        memset(out, 0, (size_t)len);
+        audio_ring *hr = &g_host_ring;
+        if (hr->active && hr->buf) {
+            for (int i = 0; i < frames; i++) {
+                if (hr->count == 0) break;
+                out[2 * i] = hr->buf[2 * hr->tail];
+                out[2 * i + 1] = hr->buf[2 * hr->tail + 1];
+                hr->tail = (hr->tail + 1) % RING_SAMPLES;
+                hr->count--;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_lock);
 
     g_last_cb_us = now;
@@ -293,6 +308,9 @@ void psprecomp_audio_shutdown(void) {
     if (opened) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     pthread_mutex_lock(&g_lock);
     for (int c = 0; c < AUDIO_CHANNELS; c++) { free(g_ring[c].buf); g_ring[c].buf = NULL; }
+    free(g_host_ring.buf);
+    memset(&g_host_ring, 0, sizeof g_host_ring);
+    g_host_override = 0;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -332,6 +350,10 @@ void psprecomp_audio_reset(void) {
         g_skip_left[c] = 0;
         g_skip_aborted[c] = 0;
     }
+    g_host_ring.head = g_host_ring.tail = g_host_ring.count = 0;
+    g_host_ring.active = g_host_ring.stopping = g_host_ring.dry = 0;
+    g_host_ring.target = 0;
+    g_host_override = 0;
     g_last_cb_us = 0;
     g_last_report_us = 0;
     g_start_us = 0;
@@ -515,6 +537,84 @@ void psp_audio_output(int channel, int leftvol, int rightvol,
     if (peak < g_mag_min) g_mag_min = peak;
     g_audio_blocks++;
     if (peak > g_audio_maxblocks) g_audio_maxblocks = peak;
+}
+
+static void ensure_target_locked(uint32_t block_frames) {
+    if (!g_target) {
+        const char *e = getenv("EMOTIONALSENSE_AUDIO_LATENCY_MS");
+        int ms = e ? atoi(e) : audio_buf_ms_cfg();
+        uint32_t cfg = ms > 0 ? (uint32_t)ms * AUDIO_OUT_FREQ / 1000 : 0;
+        uint32_t base = (uint32_t)g_dev_samples + JITTER_SAMPLES + (ms < 20 ? 0u : (uint32_t)MARGIN_SAMPLES);
+        g_target = base > cfg ? base : cfg;
+        psp_perf_note("audio: prefill target %u frames (%.1f ms): option %d ms, device %d frames\n", g_target,
+                      g_target * 1000.0 / AUDIO_OUT_FREQ, ms, g_dev_samples);
+    }
+    uint32_t blk_cap = block_frames > (uint32_t)g_dev_samples * 2u ? (uint32_t)g_dev_samples * 2u : block_frames;
+    int ms_opt = audio_buf_ms_cfg();
+    uint32_t floor = blk_cap + JITTER_SAMPLES + (ms_opt < 20 ? 0u : (uint32_t)MARGIN_SAMPLES);
+    if (floor > g_target) {
+        g_target = floor;
+        for (int c = 0; c < AUDIO_CHANNELS; c++) {
+            audio_ring *o = &g_ring[c];
+            if (o->target && o->target < g_target) {
+                o->target = g_target;
+                o->active = 0;   /* re-prefill to the new common target */
+            }
+        }
+    }
+    if (g_target > RING_SAMPLES / 2) g_target = RING_SAMPLES / 2;
+}
+
+void psp_audio_host_override(int on) {
+    if (on && !audio_open()) return;
+    pthread_mutex_lock(&g_lock);
+    if (on) {
+        ensure_target_locked(2048u);
+        if (!g_host_ring.buf) g_host_ring.buf = calloc((size_t)RING_SAMPLES * 2, sizeof(int16_t));
+        g_host_ring.head = g_host_ring.tail = g_host_ring.count = 0;
+        g_host_ring.active = g_host_ring.stopping = g_host_ring.dry = 0;
+        g_host_ring.target = g_target;
+        g_host_override = 1;
+    } else {
+        g_host_override = 0;
+        g_host_ring.head = g_host_ring.tail = g_host_ring.count = 0;
+        g_host_ring.active = g_host_ring.stopping = g_host_ring.dry = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void psp_audio_host_push(const int16_t *pcm, int frames) {
+    if (!pcm || frames <= 0) return;
+    pthread_mutex_lock(&g_lock);
+    if (!g_host_override) { pthread_mutex_unlock(&g_lock); return; }
+    if (!g_host_ring.buf) g_host_ring.buf = calloc((size_t)RING_SAMPLES * 2, sizeof(int16_t));
+    if (!g_host_ring.buf) { pthread_mutex_unlock(&g_lock); return; }
+    uint32_t space = RING_SAMPLES - g_host_ring.count;
+    uint32_t n = (uint32_t)frames < space ? (uint32_t)frames : space;
+    for (uint32_t i = 0; i < n; i++) {
+        g_host_ring.buf[2 * g_host_ring.head]     = pcm[2 * i];
+        g_host_ring.buf[2 * g_host_ring.head + 1] = pcm[2 * i + 1];
+        g_host_ring.head = (g_host_ring.head + 1) % RING_SAMPLES;
+    }
+    g_host_ring.count += n;
+    g_host_ring.last_fill_us = host_now_us();
+    if (!g_host_ring.target) g_host_ring.target = g_target;
+    if (!g_host_ring.active && g_host_ring.count >= g_host_ring.target) g_host_ring.active = 1;
+    pthread_mutex_unlock(&g_lock);
+}
+
+uint32_t psp_audio_host_queued_frames(void) {
+    pthread_mutex_lock(&g_lock);
+    uint32_t c = g_host_ring.count;
+    pthread_mutex_unlock(&g_lock);
+    return c;
+}
+
+uint32_t psp_audio_host_target_frames(void) {
+    pthread_mutex_lock(&g_lock);
+    uint32_t t = g_target ? g_target : (uint32_t)g_dev_samples;
+    pthread_mutex_unlock(&g_lock);
+    return t;
 }
 
 int audio_passing_blocks(void) {

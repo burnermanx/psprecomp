@@ -82,6 +82,13 @@ void psprecomp_audio_report(void);
  * ring in frames (0 when none is active). */
 void psp_audio_perf(uint64_t *blocks, uint64_t *underruns, uint32_t *level_min, uint32_t *level_max);
 
+/* Host audio override (opt-in, used by in-engine calibration): mutes guest audio output while still draining
+ * guest rings, and plays host-synthesized 44.1 kHz stereo PCM through the exact same SDL device & prefill target. */
+void psp_audio_host_override(int on);
+void psp_audio_host_push(const int16_t *pcm, int frames);
+uint32_t psp_audio_host_queued_frames(void);
+uint32_t psp_audio_host_target_frames(void);
+
 #ifdef __cplusplus
 }
 #endif

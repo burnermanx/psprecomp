@@ -116,15 +116,25 @@ static void virt_key(const char *guest, char *out, size_t cap) {
     out[n] = '\0';
 }
 
+void psp_io_remove_virtual(const char *guest_path);
+
 void psp_io_add_virtual(const char *guest_path, const psp_io_vfile *vf) {
     char key[200];
     virt_key(guest_path, key, sizeof key);
+    psp_io_remove_virtual(guest_path);
     for (int i = 0; i < MAX_VIRT; i++)
-        if (!g_virt[i].key[0] || !strcmp(g_virt[i].key, key)) {
+        if (!g_virt[i].key[0]) {
             snprintf(g_virt[i].key, sizeof g_virt[i].key, "%s", key);
             g_virt[i].vf = *vf;
             return;
         }
+}
+
+void psp_io_remove_virtual(const char *guest_path) {   /* files already open keep reading it */
+    char key[200];
+    virt_key(guest_path, key, sizeof key);
+    for (int i = 0; i < MAX_VIRT; i++)
+        if (g_virt[i].key[0] && !strcmp(g_virt[i].key, key)) g_virt[i].key[0] = '\0';
 }
 
 static const psp_io_vfile *virt_find(const char *guest) {
@@ -471,7 +481,7 @@ static void hle_Open(void) {
     if (flags & PSP_O_TRUNC)                  mode = (flags & PSP_O_RDWR) == PSP_O_RDWR ? "w+b" : "wb";
     else if (flags & PSP_O_APPEND)            mode = "ab";
     else if ((flags & PSP_O_RDWR) == PSP_O_RDWR) mode = "r+b";
-    else if (flags & PSP_O_WRONLY)            mode = (flags & PSP_O_CREAT) ? "wb" : "r+b";
+    else if (flags & PSP_O_WRONLY)            mode = "r+b";   /* CREAT without TRUNC keeps what is there; a new file is made below */
 
     FILE *f = fopen(host, mode);
     if (!f && (flags & PSP_O_CREAT)) f = fopen(host, "w+b");
@@ -965,6 +975,9 @@ static void hle_Devctl(void) {
             psp_write32(buf + 12, 512);    /* sector size */
             psp_write32(buf + 16, 64);     /* sectors per cluster */
         }
+    } else if (cmd == 0x02415821u && indata) {
+        /* register for "Memory Stick inserted": a PSP with a card calls the callback right away */
+        psp_callback_notify(psp_read32(indata), 1);
     } else if (outdata) {
         psp_write32(outdata, 1);
     }

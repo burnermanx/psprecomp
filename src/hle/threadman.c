@@ -2294,6 +2294,7 @@ static int deliver_callbacks(void) {
          * an interrupt handler, and the same one a thread body gets on entry. */
         psp_cpu_state saved = psp_cpu;        psp_cpu.r[PSP_REG_A0] = c->arg;      /* what the guest passed at create time */
         psp_cpu.r[PSP_REG_A1] = arg;         /* and what the notification carried */
+        psp_cpu.r[PSP_REG_A2] = c->arg;      /* the PSP's signature is (count, arg, common): games read common here */
         psp_cpu.r[PSP_REG_RA] = 0;
         if (getenv("EMOTIONALSENSE_TRACE_CB"))
             psp_log("cbr: uid=%u func=%08X arg=%08X\n", c->uid, c->func, arg);

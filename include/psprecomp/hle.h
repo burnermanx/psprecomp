@@ -211,6 +211,7 @@ typedef struct psp_io_vfile {
 /* Host path of a guest path (disc0:/ms0: rules, case-insensitive on the Memory Stick) in `out`; 1 when a regular file is there. */
 int psp_io_host_path(const char *guest, char *out, size_t cap);
 void psp_io_add_virtual(const char *guest_path, const psp_io_vfile *vf);
+void psp_io_remove_virtual(const char *guest_path);
 const char *psp_io_root(void);
 void psp_io_escape_name(const char *in, char *out, size_t cap);
 uint64_t psp_io_bytes_read(void);

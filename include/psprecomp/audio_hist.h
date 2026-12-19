@@ -85,6 +85,8 @@ void psp_audio_perf(uint64_t *blocks, uint64_t *underruns, uint32_t *level_min, 
 /* Host audio override (opt-in, used by in-engine calibration): mutes guest audio output while still draining
  * guest rings, and plays host-synthesized 44.1 kHz stereo PCM through the exact same SDL device & prefill target. */
 void psp_audio_host_override(int on);
+/* Guest channels play as silence while on; their pacing and the queue latency stay as they are. */
+void psp_audio_mute(int on);
 void psp_audio_host_push(const int16_t *pcm, int frames);
 uint32_t psp_audio_host_queued_frames(void);
 uint32_t psp_audio_host_target_frames(void);

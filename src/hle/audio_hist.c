@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <time.h>
 #include "host_clock.h"
@@ -458,13 +459,17 @@ int psp_audio_skip_expired(int channel) {
 }
 static int skipping(int ci) { return psp_audio_skip_left(ci) > 0; }
 
+static atomic_int g_mute;
+void psp_audio_mute(int on) { atomic_store(&g_mute, on); }
+
 void psp_audio_output(int channel, int leftvol, int rightvol,
                       const int16_t *buf, int samples) {
     if (!buf || samples <= 0) return;
     const int ci = channel < 0 ? 0 : channel >= AUDIO_CHANNELS ? AUDIO_CHANNELS - 1 : channel;
     if (skipping(ci)) { g_skip_left[ci] -= samples; return; }
     if (!audio_open()) return;
-    const int lv = scale_vol(leftvol), rv = scale_vol(rightvol);
+    const int mute = atomic_load(&g_mute);
+    const int lv = mute ? 0 : scale_vol(leftvol), rv = mute ? 0 : scale_vol(rightvol);
     uint64_t peak = 0, sum = 0;
 
     pthread_mutex_lock(&g_lock);

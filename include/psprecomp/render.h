@@ -268,11 +268,17 @@ typedef struct {
 void psp_render_set_tex_patches(const psp_tex_patch *p, int n);
 
 /* Hidden draws: a draw with a texture of this dump key whose vertices all lie inside (x0,y0)-(x1,y1) (PSP pixels) is not
- * drawn. The union of the hidden draws of one frame is kept for the host, which draws a widget of its own there (an overlay):
- * psp_render_hide_seen gives, for rule i, the bounding box of the last presented frame into rect[5] (x0,y0,x1,y1 and the alpha 0..255 of the first vertex) and returns the number of draws, 0 if none. Vulkan only. */
+ * drawn. A host that has a widget of its own for it gives its image to psp_render_set_hide_paint: it is drawn in the hidden
+ * draw's place in the draw order, with its blend and vertex colour, so what the game draws later (a fade, a dialog) covers
+ * it too. Vulkan only. */
 typedef struct { uint64_t key; int x0, y0, x1, y1; } psp_hide_rule;
 void psp_render_set_hide_rules(const psp_hide_rule *r, int n);   /* at most 8 */
-int  psp_render_hide_seen(int i, int *rect);
+/* px: w*h texels, 0xAABBGGRR with straight alpha, over cw x ch PSP pixels from (x, y) of the hidden draw's top-left;
+ * uploaded again when gen or the size changes. */
+typedef struct { const uint32_t *px; int w, h, x, y, cw, ch; uint32_t gen; } psp_hide_image;
+/* Asked on the renderer's thread at the first hidden draw of rule `rule` in a frame, with that draw's box (x0,y0,x1,y1 in PSP
+ * pixels): fill img and return 1, or 0 for nothing. */
+void psp_render_set_hide_paint(int (*paint)(int rule, const int *box, psp_hide_image *img));
 
 /* Texture dump (EMOTIONALSENSE_TEX_DUMP). Writes RGBA8 PNGs, no dependency. */
 int  psp_tex_png_write(const char *path, const uint32_t *rgba, int w, int h);

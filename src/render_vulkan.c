@@ -1654,31 +1654,10 @@ static void draw_trace_init(void) {
 /* ---- Hidden draws (psp_hide_rule): the host draws a widget of its own over one of the game's ---- */
 static const psp_hide_rule *g_hide;
 static int g_hide_n;
-static volatile int g_hide_cur[8][5], g_hide_last[8][5], g_hide_cur_n[8], g_hide_last_n[8];
+static int (*g_hide_paint)(int rule, const int *box, psp_hide_image *img);
+static uint8_t g_hide_drawn[8];     /* the frame already has that rule's image */
 void psp_render_set_hide_rules(const psp_hide_rule *r, int n) { g_hide = r; g_hide_n = n > 8 ? 8 : n; }
-int psp_render_hide_seen(int i, int *rect) {
-    if (i < 0 || i >= g_hide_n || !g_hide_last_n[i]) return 0;
-    for (int k = 0; k < 5; k++) rect[k] = g_hide_last[i][k];   /* x0 y0 x1 y1 and the alpha (0..255) of its first vertex */
-    return g_hide_last_n[i];
-}
-static int g_hide_done[8][5], g_hide_done_n[8], g_hide_prev[8][5], g_hide_prev_n[8], g_hide_prev2[8][5], g_hide_prev2_n[8];
-static void hide_frame_end(void) {          /* the frame's draws are all in: the places it was seen at wait for the export */
-    for (int i = 0; i < g_hide_n; i++) {
-        for (int k = 0; k < 5; k++) { g_hide_prev2[i][k] = g_hide_prev[i][k]; g_hide_prev[i][k] = g_hide_done[i][k]; g_hide_done[i][k] = g_hide_cur[i][k]; }
-        g_hide_prev2_n[i] = g_hide_prev_n[i];
-        g_hide_prev_n[i] = g_hide_done_n[i];
-        g_hide_done_n[i] = g_hide_cur_n[i];
-        g_hide_cur_n[i] = 0;
-    }
-}
-/* shortcut: two frames of delay, measured: the picture that leaves at a present holds the draws of two presents before (the game draws one
- * buffer while the other is shown); a game that presents what it just drew would need the newest. */
-static void hide_export(void) {             /* the frame left for the window (copy or publish): its places become the visible ones */
-    for (int i = 0; i < g_hide_n; i++) {
-        for (int k = 0; k < 5; k++) g_hide_last[i][k] = g_hide_prev2[i][k];
-        g_hide_last_n[i] = g_hide_prev2_n[i];
-    }
-}
+void psp_render_set_hide_paint(int (*paint)(int rule, const int *box, psp_hide_image *img)) { g_hide_paint = paint; }
 
 void psp_render_set_tex_patches(const psp_tex_patch *p, int n) { g_tex_patches = p; g_tex_patch_n = n; }
 
@@ -4047,6 +4026,39 @@ static void xj_record(const vk_draw_cmd *c) {
     j->nv += n;
 }
 
+/* The host's image of a hide rule in the texture cache, under an address no guest texture has. */
+static int hide_image_slot(int rule, const psp_hide_image *img) {
+    const uint32_t addr = 0xF0000000u + (uint32_t)rule, bytes = (uint32_t)img->w * (uint32_t)img->h * 4u;
+    int slot = -1;
+    for (int i = 2; i < MAX_TEX_CACHE; i++) {
+        vk_tex_entry *e = &g_tex_cache[i];
+        if (!e->used || e->tex_addr != addr || e->img_w != img->w || e->img_h != img->h) continue;
+        if (e->data_hash == img->gen) { e->last_used = ++g_use_tick; e->batch_used = g_batch_id; return i; }
+        if (e->batch_used != g_batch_id && !xj_pinned(e)) slot = i;
+    }
+    if (bytes > g_tex_cap) return -1;
+    if (slot < 0) slot = alloc_tex_slot(img->w, img->h, PSP_TEXFMT_RGBA, 1);
+    if (slot < 0) return -1;
+    uint32_t off = (g_tex_staging_off + 3u) & ~3u;
+    if (off + bytes > g_tex_cap || g_num_tex_uploads >= MAX_TEX_UPLOADS) { vk_flush(); off = (g_tex_staging_off + 3u) & ~3u; }
+    memcpy(g_tex_staging_ptr + off, img->px, bytes);
+    g_tex_staging_off = off + bytes;
+    g_tex_uploads[g_num_tex_uploads++] = (vk_tex_upload){ slot, off, img->w, img->h };
+    vk_tex_entry *e = &g_tex_cache[slot];
+    e->tex_addr = addr;
+    e->tex_w = img->w;
+    e->tex_h = img->h;
+    e->tex_fmt = PSP_TPSM_8888;
+    e->data_hash = img->gen;
+    e->last_used = ++g_use_tick;
+    e->batch_used = g_batch_id;
+    e->uv_scale = 1;
+    e->img_src = 0;
+    e->gv = 0;
+    e->dkey = 0;
+    return slot;
+}
+
 static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_state *st) {
     if (!g_vk_inited && vk_init(FB_W, FB_H) != 0) {
         psp_render_software.draw(prim, v, count, st);
@@ -4092,6 +4104,8 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
         }
     }
     int tex_slot = resolve_texture(st, fuv);
+    psp_draw_state hst;                      /* a hidden draw replaced by the host's image */
+    psp_vertex hv[2];
     if ((g_hide_n || g_draw_trace_on) && st->tex_enable && g_tex_cache[tex_slot].dkey) {
         float bx0 = 1e9f, bx1 = -1e9f, by0 = 1e9f, by1 = -1e9f;
         for (int i = 0; i < count; i++) {
@@ -4107,16 +4121,37 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
         for (int i = 0; i < g_hide_n; i++) {
             const psp_hide_rule *h = &g_hide[i];
             if (h->key != dk || bx0 < h->x0 || bx1 > h->x1 || by0 < h->y0 || by1 > h->y1) continue;
-            int *c = (int *)g_hide_cur[i];
-            if (!g_hide_cur_n[i]) { c[0] = (int)bx0; c[1] = (int)by0; c[2] = (int)bx1; c[3] = (int)by1; c[4] = (int)(v[0].rgba >> 24); }
-            else {
-                if ((int)bx0 < c[0]) c[0] = (int)bx0;
-                if ((int)by0 < c[1]) c[1] = (int)by0;
-                if ((int)bx1 > c[2]) c[2] = (int)bx1;
-                if ((int)by1 > c[3]) c[3] = (int)by1;
-            }
-            g_hide_cur_n[i]++;
-            return;
+            psp_hide_image img;
+            const int box[4] = { (int)bx0, (int)by0, (int)bx1, (int)by1 };
+            if (g_hide_drawn[i] || !g_hide_paint || !g_hide_paint(i, box, &img)) return;
+            g_hide_drawn[i] = 1;
+            tex_slot = hide_image_slot(i, &img);
+            if (tex_slot < 0) return;
+            hst = *st;
+            hst.tex_w = img.w;
+            hst.tex_h = img.h;
+            hst.tex_func = 0;                /* modulate: the vertex colour still fades it */
+            hst.tex_alpha = 1;
+            hst.tex_double = hst.ctest_enable = 0;
+            hst.tex_clamp_u = hst.tex_clamp_v = 1;
+            hv[0] = v[1 < count ? 1 : 0];    /* a sprite takes its colour from the second vertex */
+            hv[0].x = (int)bx0 + img.x;
+            hv[0].y = (int)by0 + img.y;
+            hv[0].fx = (float)hv[0].x;
+            hv[0].fy = (float)hv[0].y;
+            hv[0].u = hv[0].v = 0.0f;
+            hv[1] = hv[0];
+            hv[1].x += img.cw;
+            hv[1].y += img.ch;
+            hv[1].fx = (float)hv[1].x;
+            hv[1].fy = (float)hv[1].y;
+            hv[1].u = (float)img.w;
+            hv[1].v = (float)img.h;
+            st = &hst;
+            v = hv;
+            count = 2;
+            prim = PSP_PRIM_SPRITES;
+            break;
         }
     }
     g_uv_scale = g_tex_cache[tex_slot].uv_scale > 0
@@ -4312,11 +4347,10 @@ static void vk_copy_frame(void) {
 }
 
 static void vk_present(void) {
-    hide_frame_end();
+    memset(g_hide_drawn, 0, sizeof g_hide_drawn);
     vk_flush();
     if (g_direct_live) dp_publish_front();   /* the window shows it from the GPU; no copy to host memory */
     else vk_copy_frame();
-    hide_export();   /* the widgets' places become visible together with the frame that has them */
 }
 
 /* The frame at internal resolution, for the window and for captures. At 1x

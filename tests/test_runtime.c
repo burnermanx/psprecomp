@@ -150,6 +150,10 @@ static void test_memory(void) {
     (void)psp_read32(PSP_VRAM_BASE + PSP_VRAM_SIZE - 2);
     CHECK(psp_mem_bad_access == before + 1, "straddling read is rejected");
 
+    /* A huge size must not wrap the end-of-region sum into range. */
+    CHECK(psp_mem_ptr(0x08800000u, 0xFFFFFFF0u) == NULL, "a size that wraps the sum is rejected");
+    CHECK(psp_mem_ptr(0x08800000u, 4) != NULL, "an ordinary range is still mapped");
+
     psp_mem_free();
 }
 

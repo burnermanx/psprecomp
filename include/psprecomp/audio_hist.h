@@ -87,6 +87,9 @@ void psp_audio_perf(uint64_t *blocks, uint64_t *underruns, uint32_t *level_min, 
 void psp_audio_host_override(int on);
 /* Guest channels play as silence while on; their pacing and the queue latency stay as they are. */
 void psp_audio_mute(int on);
+
+/* Mono output, off by default: the final mix (guest or host override) goes out as (L+R)/2 on both channels. */
+void psp_audio_mono(int on);
 void psp_audio_host_push(const int16_t *pcm, int frames);
 uint32_t psp_audio_host_queued_frames(void);
 uint32_t psp_audio_host_target_frames(void);

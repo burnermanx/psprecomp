@@ -132,6 +132,9 @@ static int16_t clamp16(int32_t v) {
     return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
 }
 
+static atomic_int g_mono;           /* psp_audio_mono */
+void psp_audio_mono(int on) { atomic_store(&g_mono, on); }
+
 /* The device callback: sum every active ring into the output, saturating.
  * A ring is consumed only after its prefill target; if it runs dry while the
  * guest is still feeding it, that is a real underrun and the channel re-arms.
@@ -210,6 +213,11 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         }
     }
     pthread_mutex_unlock(&g_lock);
+
+    /* Last step, over whatever is going out: a device with one speaker may play only one of the two channels. */
+    if (atomic_load(&g_mono))
+        for (int i = 0; i < frames; i++)
+            out[2 * i] = out[2 * i + 1] = (int16_t)(((int32_t)out[2 * i] + out[2 * i + 1]) / 2);
 
     g_last_cb_us = now;
     if (trace_on()) {

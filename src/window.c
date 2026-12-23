@@ -936,6 +936,9 @@ void psp_window_report_modes(void) {
     }
     psp_report("%s", g_vrr_lines);
     if (g_hfps_why[0]) psp_report("high fps: %s\n", g_hfps_why);
+    for (int i = 0; i < SDL_NumJoysticks(); i++)     /* a report about buttons needs the controller */
+        psp_report("controller %d: '%s' vid=%04x pid=%04x%s\n", i, SDL_JoystickNameForIndex(i), SDL_JoystickGetDeviceVendor(i),
+                   SDL_JoystickGetDeviceProduct(i), SDL_IsGameController(i) ? "" : " (SDL has no mapping for it: the game cannot use it)");
 }
 
 /* --high-fps auto (psp_render_high_fps < 0): on when the screen is fixed refresh and its mode is above 62 Hz. Resolved in the

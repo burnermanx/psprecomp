@@ -143,6 +143,18 @@ void psp_window_capture(int on);               /* on: the next key goes to psp_w
 int psp_window_capture_key(char *buf, size_t n);   /* 1 and its name, or 0; Escape comes back as "Escape" (cancel) */
 uint32_t psp_window_keymap_bits(const uint8_t *ks, int alt, int *stick_dir, uint32_t *trig);   /* pure: for tests */
 
+/* Controller map (SDL window only). The first PSP_PAD_ACTIONS actions (up .. select), one button each:
+ * "A" "B" "X" "Y" (by position) "LB" "RB" "LT" "RT" "LS" "RS" "Back" "Start" "D-Pad Up|Down|Left|Right";
+ * PlayStation names (Cross, L1, Options...) are accepted. A button another action holds swaps with it. */
+#define PSP_PAD_ACTIONS 12
+int psp_window_set_pad_button(const char *action, const char *button);   /* 0, -1 unknown */
+void psp_window_padmap_reset(void);
+int psp_window_pad_button_name(const char *action, char *buf, size_t n);
+int psp_window_pad_face(int pos);   /* face position (0 bottom, 1 right, 2 left, 3 top) that does the face action pos, -1 none */
+void psp_window_pad_capture(int on);           /* on: the next button goes to psp_window_pad_capture_name, not the game */
+int psp_window_pad_capture_name(char *buf, size_t n);
+uint32_t psp_window_padmap_bits(uint32_t pressed, uint32_t *trig);   /* pure: for tests */
+
 /* Lock-free touch overlay input state (Android). `lx`/`ly` default to 128
  * (center); any non-128 value overrides the analog axis. */
 void psp_window_set_touch_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint32_t triggers);

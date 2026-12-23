@@ -260,6 +260,13 @@ int psp_window_set_keymap(const char *s) { (void)s; return 0; }
 int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
 void psp_window_capture(int on) { (void)on; }
 int psp_window_capture_key(char *b, size_t n) { (void)b; (void)n; return 0; }
+int psp_window_set_pad_button(const char *a, const char *b) { (void)a; (void)b; return -1; }
+void psp_window_padmap_reset(void) {}
+int psp_window_pad_button_name(const char *a, char *b, size_t n) { (void)a; if (n) b[0] = 0; return -1; }
+int psp_window_pad_face(int pos) { (void)pos; return -1; }
+void psp_window_pad_capture(int on) { (void)on; }
+int psp_window_pad_capture_name(char *b, size_t n) { (void)b; (void)n; return 0; }
+uint32_t psp_window_padmap_bits(uint32_t p, uint32_t *t) { (void)p; (void)t; return 0; }
 uint32_t psp_window_keymap_bits(const uint8_t *k, int a, int *s, uint32_t *t) { (void)k; (void)a; (void)t; if (s) *s = 0; return 0; }
 void psp_window_set_overlay(psp_overlay_fn fn) { (void)fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (void)h; return 0; }
@@ -384,8 +391,21 @@ static void sc_name(int sc, char *buf, size_t n) {
     snprintf(buf, n, "%s", nm);
     if (buf[0] && !buf[1] && buf[0] >= 'A' && buf[0] <= 'Z') buf[0] = (char)(buf[0] + 32);
 }
+/* Names a launcher that captures keys in a browser writes, to SDL's. */
+static const char *key_alias(const char *n) {
+    static const char *const AL[][2] = {
+        { "Shift", "Left Shift" }, { "Ctrl", "Left Ctrl" }, { "Alt", "Left Alt" }, { "Page Up", "PageUp" },
+        { "Page Down", "PageDown" }, { "Caps Lock", "CapsLock" }, { "Period", "." }, { "Minus", "-" },
+        { "Semicolon", ";" }, { "Quote", "'" }, { "Backquote", "`" }, { "BracketLeft", "[" },
+        { "BracketRight", "]" }, { "Slash", "/" }, { "Backslash", "\\" } };
+    for (size_t i = 0; i < sizeof AL / sizeof AL[0]; i++) if (SDL_strcasecmp(n, AL[i][0]) == 0) return AL[i][1];
+    return n;
+}
 static int name_sc(const char *name) {
     if (!name || !*name || strcmp(name, "none") == 0) return 0;
+    char np[32];
+    if (SDL_strncasecmp(name, "Numpad ", 7) == 0) { snprintf(np, sizeof np, "Keypad %s", name + 7); name = np; }
+    name = key_alias(name);
     SDL_Keycode k = SDL_GetKeyFromName(name);
     const int sc = k == SDLK_UNKNOWN ? 0 : (int)SDL_GetScancodeFromKey(k);
     return sc ? sc : -1;                     /* a name that is no key of this layout is refused, never "none" */
@@ -409,6 +429,74 @@ int psp_window_key_name(const char *action, char *buf, size_t n) {
     return 0;
 }
 const char *psp_window_action_name(int i) { return i >= 0 && i < A_COUNT ? k_act_name[i] : NULL; }
+
+/* Controller map: one button per action for the first PSP_PAD_ACTIONS actions (up .. select). A source
+ * is a button or, past SDL's buttons, a trigger; the first four are the face buttons by position
+ * (bottom, right, left, top: the order of cross, circle, square, triangle). */
+enum { PS_LT = 6, PS_RT = 7, PS_COUNT = 16 };
+static const struct { const char *name[5]; int btn; } k_src[PS_COUNT] = {
+    { { "A", "Cross" }, SDL_CONTROLLER_BUTTON_A }, { { "B", "Circle" }, SDL_CONTROLLER_BUTTON_B },
+    { { "X", "Square" }, SDL_CONTROLLER_BUTTON_X }, { { "Y", "Triangle" }, SDL_CONTROLLER_BUTTON_Y },
+    { { "LB", "L1" }, SDL_CONTROLLER_BUTTON_LEFTSHOULDER }, { { "RB", "R1" }, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
+    { { "LT", "L2" }, -1 }, { { "RT", "R2" }, -1 },
+    { { "LS", "L3" }, SDL_CONTROLLER_BUTTON_LEFTSTICK }, { { "RS", "R3" }, SDL_CONTROLLER_BUTTON_RIGHTSTICK },
+    { { "Back", "Select", "Share", "View", "Create" }, SDL_CONTROLLER_BUTTON_BACK },
+    { { "Start", "Options", "Menu" }, SDL_CONTROLLER_BUTTON_START },
+    { { "D-Pad Up", "DPad Up" }, SDL_CONTROLLER_BUTTON_DPAD_UP }, { { "D-Pad Down", "DPad Down" }, SDL_CONTROLLER_BUTTON_DPAD_DOWN },
+    { { "D-Pad Left", "DPad Left" }, SDL_CONTROLLER_BUTTON_DPAD_LEFT }, { { "D-Pad Right", "DPad Right" }, SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
+};
+#define PAD_DEF { 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 11, 10 }
+static const int k_pad_def[PSP_PAD_ACTIONS] = PAD_DEF;
+static int g_pad_src[PSP_PAD_ACTIONS] = PAD_DEF;
+static atomic_int g_pad_capture;    /* 1: the next button pressed goes to g_pad_cap, the game sees none */
+static atomic_int g_pad_cap;        /* source + 1 */
+
+static int src_index(const char *name) {
+    for (int i = 0; name && i < PS_COUNT; i++)
+        for (int k = 0; k < 5 && k_src[i].name[k]; k++)
+            if (SDL_strcasecmp(name, k_src[i].name[k]) == 0) return i;
+    return -1;
+}
+int psp_window_set_pad_button(const char *action, const char *button) {
+    const int a = act_index(action), src = src_index(button);
+    if (a < 0 || a >= PSP_PAD_ACTIONS || src < 0) return -1;
+    for (int i = 0; i < PSP_PAD_ACTIONS; i++)
+        if (i != a && g_pad_src[i] == src) g_pad_src[i] = g_pad_src[a];   /* conflict: the two swap */
+    g_pad_src[a] = src;
+    return 0;
+}
+void psp_window_padmap_reset(void) { memcpy(g_pad_src, k_pad_def, sizeof g_pad_src); }
+int psp_window_pad_button_name(const char *action, char *buf, size_t n) {
+    const int a = act_index(action);
+    if (a < 0 || a >= PSP_PAD_ACTIONS) { if (n) buf[0] = 0; return -1; }
+    snprintf(buf, n, "%s", k_src[g_pad_src[a]].name[0]);
+    return 0;
+}
+int psp_window_pad_face(int pos) {
+    if (pos < 0 || pos > 3) return -1;
+    const int src = g_pad_src[A_CROSS + pos];
+    return src < 4 ? src : -1;
+}
+void psp_window_pad_capture(int on) { atomic_store(&g_pad_cap, 0); atomic_store(&g_pad_capture, on != 0); }
+int psp_window_pad_capture_name(char *buf, size_t n) {
+    const int c = atomic_exchange(&g_pad_cap, 0);
+    if (!c) return 0;
+    snprintf(buf, n, "%s", k_src[c - 1].name[0]);
+    return 1;
+}
+/* The PSP buttons for the pressed sources (bit i = source i); a trigger no action holds keeps its role. */
+uint32_t psp_window_padmap_bits(uint32_t pressed, uint32_t *trig) {
+    uint32_t b = 0, used = 0;
+    for (int a = 0; a < PSP_PAD_ACTIONS; a++) {
+        used |= 1u << g_pad_src[a];
+        if (pressed & (1u << g_pad_src[a])) b |= k_act_bit[a];
+    }
+    if (trig) {
+        if (pressed & ~used & (1u << PS_LT)) *trig |= PSP_TRIG_LEFT;
+        if (pressed & ~used & (1u << PS_RT)) *trig |= PSP_TRIG_RIGHT;
+    }
+    return b;
+}
 
 /* "cross=z,circle=x": resets to the default first, then applies each pair; returns how many were refused. */
 int psp_window_set_keymap(const char *spec) {
@@ -508,21 +596,18 @@ static int pad_kind(SDL_GameController *gc) {
 static atomic_int g_pad_kind;       /* kind of the controller that last pressed something, 0 none */
 int psp_window_pad_kind(void) { return atomic_load(&g_pad_kind); }
 
-static uint32_t pad(SDL_GameController *gc, uint8_t *ax, uint8_t *ay, uint32_t *trig, int *moved) {
-    static const struct { SDL_GameControllerButton btn; uint32_t bit; } P[] = {
-        { SDL_CONTROLLER_BUTTON_DPAD_UP, B_UP }, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, B_RIGHT },
-        { SDL_CONTROLLER_BUTTON_DPAD_DOWN, B_DOWN }, { SDL_CONTROLLER_BUTTON_DPAD_LEFT, B_LEFT },
-        { SDL_CONTROLLER_BUTTON_A, B_CROSS }, { SDL_CONTROLLER_BUTTON_B, B_CIRCLE },
-        { SDL_CONTROLLER_BUTTON_X, B_SQUARE }, { SDL_CONTROLLER_BUTTON_Y, B_TRIANGLE },
-        { SDL_CONTROLLER_BUTTON_LEFTSHOULDER, B_L }, { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, B_R },
-        { SDL_CONTROLLER_BUTTON_START, B_START }, { SDL_CONTROLLER_BUTTON_BACK, B_SELECT },
-    };
+static uint32_t pad_pressed(SDL_GameController *gc) {
+    uint32_t p = 0;
+    for (int i = 0; i < PS_COUNT; i++)
+        if (k_src[i].btn >= 0 && SDL_GameControllerGetButton(gc, (SDL_GameControllerButton)k_src[i].btn)) p |= 1u << i;
+    if (SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT)  > 8000) p |= 1u << PS_LT;
+    if (SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000) p |= 1u << PS_RT;
+    return p;
+}
+
+static uint32_t pad(SDL_GameController *gc, uint32_t pressed, uint8_t *ax, uint8_t *ay, uint32_t *trig, int *moved) {
     if (!gc) return 0;
-    uint32_t b = 0;
-    for (size_t i = 0; i < sizeof P / sizeof P[0]; i++)
-        if (SDL_GameControllerGetButton(gc, P[i].btn)) b |= P[i].bit;
-    if (SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT)  > 8000) *trig |= PSP_TRIG_LEFT;
-    if (SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000) *trig |= PSP_TRIG_RIGHT;
+    const uint32_t b = psp_window_padmap_bits(pressed, trig);
     /* The PSP stick is 0..255 with 128 at rest and y growing downwards --
      * the same direction as SDL's. */
     const int lx = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
@@ -1465,7 +1550,7 @@ static int window_main(void *arg) {
                     for (int i = 0; i < MAX_PADS; i++)
                         if (!gcs[i]) {
                             gcs[i] = SDL_GameControllerOpen(ev.cdevice.which);
-                            if (gcs[i] && getenv("EMOTIONALSENSE_TRACE_PAD"))
+                            if (gcs[i])     /* always: a report about buttons needs the controller */
                                 psp_log("pad: opened '%s' type=%d vid=%04x pid=%04x kind=%d\n",
                                         SDL_GameControllerName(gcs[i]), (int)SDL_GameControllerGetType(gcs[i]),
                                         SDL_GameControllerGetVendor(gcs[i]), SDL_GameControllerGetProduct(gcs[i]),
@@ -1508,10 +1593,18 @@ static int window_main(void *arg) {
         uint32_t bp = 0, bk = 0, trig = 0;
         int moved = 0;
         if (host_input_enabled()) {
+            static uint32_t held[MAX_PADS];
             for (int i = 0; i < MAX_PADS; i++) {
-                if (!gcs[i]) continue;
+                if (!gcs[i]) { held[i] = 0; continue; }
                 uint32_t t = 0;
-                const uint32_t b = pad(gcs[i], &ax, &ay, &t, &moved);
+                const uint32_t pressed = pad_pressed(gcs[i]), fresh = pressed & ~held[i];
+                held[i] = pressed;
+                if (atomic_load(&g_pad_capture)) {      /* the button goes to the host's dialog, nothing else */
+                    for (int k = 0; k < PS_COUNT && !atomic_load(&g_pad_cap); k++)
+                        if (fresh & (1u << k)) atomic_store(&g_pad_cap, k + 1);
+                    continue;
+                }
+                const uint32_t b = pad(gcs[i], pressed, &ax, &ay, &t, &moved);
                 bp |= b; trig |= t;
                 if (b || t) atomic_store(&g_pad_kind, pad_kind(gcs[i]));   /* the last one to press */
             }
@@ -1662,6 +1755,13 @@ int psp_window_set_keymap(const char *s) { (void)s; return 0; }
 int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
 void psp_window_capture(int on) { (void)on; }
 int psp_window_capture_key(char *b, size_t n) { (void)b; (void)n; return 0; }
+int psp_window_set_pad_button(const char *a, const char *b) { (void)a; (void)b; return -1; }
+void psp_window_padmap_reset(void) {}
+int psp_window_pad_button_name(const char *a, char *b, size_t n) { (void)a; if (n) b[0] = 0; return -1; }
+int psp_window_pad_face(int pos) { (void)pos; return -1; }
+void psp_window_pad_capture(int on) { (void)on; }
+int psp_window_pad_capture_name(char *b, size_t n) { (void)b; (void)n; return 0; }
+uint32_t psp_window_padmap_bits(uint32_t p, uint32_t *t) { (void)p; (void)t; return 0; }
 uint32_t psp_window_keymap_bits(const uint8_t *k, int a, int *s, uint32_t *t) { (void)k; (void)a; (void)t; if (s) *s = 0; return 0; }
 void psp_window_set_overlay(psp_overlay_fn fn) { (void)fn; }
 int psp_window_overlay_apply(uint32_t *px, int w, int h) { (void)px; (void)w; (void)h; return 0; }

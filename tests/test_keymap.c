@@ -52,6 +52,21 @@ int main(void) {
     REQUIRE(psp_window_set_keymap("cross=Escape,bogus=1,start=Space") == 2);
     REQUIRE(!strcmp(key("start"), "Space") && !strcmp(key("cross"), "z"));   /* reset first: spec replaces */
     psp_window_keymap_reset();
+    /* names a browser-based launcher writes */
+    REQUIRE(psp_window_set_key("l", "Shift") == 0 && !strcmp(key("l"), "Left Shift"));
+    REQUIRE(psp_window_set_key("r", "Numpad 1") == 0 && !strcmp(key("r"), "Keypad 1"));
+    psp_window_keymap_reset();
+    /* controller: default, swap, PlayStation names, triggers (sources: A=0 B=1 ... LT=6) */
+    psp_window_padmap_reset(); trig = 0;
+    REQUIRE(psp_window_padmap_bits(1u << 0, &trig) == 0x4000 && psp_window_pad_face(0) == 0);
+    REQUIRE(psp_window_set_pad_button("cross", "Circle") == 0);
+    REQUIRE(psp_window_padmap_bits(1u << 1, &trig) == 0x4000 && psp_window_padmap_bits(1u << 0, &trig) == 0x2000);
+    REQUIRE(psp_window_pad_face(0) == 1 && psp_window_pad_face(1) == 0);
+    trig = 0; REQUIRE(psp_window_padmap_bits(1u << 6, &trig) == 0 && trig != 0);
+    REQUIRE(psp_window_set_pad_button("l", "LT") == 0);
+    trig = 0; REQUIRE(psp_window_padmap_bits(1u << 6, &trig) == 0x0100 && trig == 0);
+    REQUIRE(psp_window_set_pad_button("cross", "Z") == -1 && psp_window_set_pad_button("stick_left", "A") == -1);
+    psp_window_padmap_reset();
     puts("keymap: ok");
     SDL_Quit();
     return 0;

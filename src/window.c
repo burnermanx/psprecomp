@@ -668,6 +668,7 @@ static char g_vk_err[256];
 
 /* Owns the SDL renderer: copies the guest's newest frame to the screen. It
  * blocks in SDL_RenderPresent (vsync) without holding up anything else. */
+int psp_window_vrr(void);
 /* The screen rate high fps paces at: EMOTIONALSENSE_HIGH_FPS_RATE, else the window's display mode, else 60. */
 static int hfps_screen_hz(void) {
     int hz = 0;
@@ -677,7 +678,8 @@ static int hfps_screen_hz(void) {
         SDL_DisplayMode dm;
         if (SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(g_win), &dm) == 0) hz = dm.refresh_rate;
     }
-    return hz < 30 || hz > 1000 ? 60 : hz;
+    if (hz < 30 || hz > 1000) hz = 60;
+    return psp_render_high_fps_60 && hz <= 62 && !psp_window_vrr() ? 75 : hz;
 }
 
 /* Is the screen in variable refresh mode right now? 1 yes, 0 no, -1 cannot tell (`why` says). Linux: GNOME's mutter tells which
@@ -864,9 +866,9 @@ static void hfps_resolve_auto(void) {
     const char *why;
     int on = 0;
     if (vrr) why = "the screen is in variable refresh mode, which already follows the guest's rate";
-    else if (hz <= 62) why = "the screen's mode is 60 Hz or less, there is nothing to add";
+    else if (hz <= 62 && !(psp_render_high_fps_60 && hz >= 50)) why = "the screen's mode is 60 Hz or less, there is nothing to add";
     else on = 1;
-    if (on) snprintf(g_hfps_why, sizeof g_hfps_why, "on (auto: fixed refresh screen at %d Hz)", hz);
+    if (on) snprintf(g_hfps_why, sizeof g_hfps_why, "on (auto: fixed refresh screen at %d Hz%s)", hz, hz <= 62 ? ", paced as 75 Hz" : "");
     if (!on) { snprintf(g_hfps_why, sizeof g_hfps_why, "off (auto: %s, mode %d Hz)", why, hz); psp_render_high_fps_effects = 0; }
     psp_render_high_fps = on ? (menus ? 2 : 1) : 0;
 }

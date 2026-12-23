@@ -171,6 +171,9 @@ extern int psp_render_high_fps;
 /* High fps effects (round 42c): 1 = the HUD's position, size and transparency animations (judgment, combo) are drawn between the guest frame
  * before and the one shown, which delays those draws by one frame; the lane stays extrapolated. 0 = off. Only with psp_render_high_fps. */
 extern int psp_render_high_fps_effects;
+/* 1 = the lane is also re-timed on a fixed 60 Hz screen: it is paced as a 75 Hz one, so each refresh shows the notes where they
+ * will be then, not on the guest's whole-vblank steps. "auto" then turns high fps on there too. Default 0; not with VRR. */
+extern int psp_render_high_fps_60;
 /* Variable refresh rate (round 42d): 0 off, 1 on, 2 auto (detected where the platform says so). With it the screen follows the
  * presents, so each guest frame is shown when it is ready and not repeated; with high fps the extras stay at the screen's
  * maximum rate (FIFO holds the presenter to it). window.c resolves it and says why in the log. */

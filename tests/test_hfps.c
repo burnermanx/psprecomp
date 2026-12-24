@@ -140,6 +140,21 @@ int main(void) {
     REQUIRE(hfps_plan(cb6, 1, cb5, 1, &fast, 0) == 0 && !cb6[0].lane);
     hfps_unit cb7[1] = { mk(77, 209, 41, 36, 44) };
     REQUIRE(hfps_plan(cb7, 1, cb6, 1, &fast, 0) == 0 && !cb7[0].lane);
+    /* marked notes: the quad drawn from that address as that rectangle gets its place once; anything else does not */
+    hfps_mark mk1 = { 0x4803A708u, 174, 26.667f, 207, 35.667f, { { 27, 36 }, { 199, 208 }, -1e6f, 5.f, 1000 } };
+    hfps_place pl;
+    float yy[2];
+    hfps_mark_put(&mk1);
+    REQUIRE(!hfps_mark_take(0x0803A708u, 174, 26.688f, 207, 35.688f, &pl));      /* off */
+    hfps_exact = 1;
+    REQUIRE(!hfps_mark_take(0x0803A708u, 174, 40, 207, 49, &pl) && !hfps_mark_take(0x0803A7ECu, 174, 26.688f, 207, 35.688f, &pl));
+    REQUIRE(hfps_mark_take(0x0803A708u, 174, 26.688f, 207, 35.688f, &pl) && !hfps_mark_take(0x0803A708u, 174, 26.688f, 207, 35.688f, &pl));
+    hfps_place_at(&pl, 1.5f, yy);
+    REQUIRE(fabsf(yy[0] - 34.5f) < 1e-4f && fabsf(yy[1] - 43.5f) < 1e-4f);
+    hfps_place_at(&pl, 100.f, yy);                                                /* stops at the line */
+    REQUIRE(yy[0] == 199 && yy[1] == 208);
+    hfps_unit la[1] = { mk(3, 241, 150, 31, 9) }, lb[1] = { mk(3, 241, 153, 31, 9) };
+    REQUIRE(hfps_plan(lb, 1, la, 1, &lane, 0) == 0);                              /* nothing is guessed for a note any more */
     puts("hfps: ok");
     return 0;
 }

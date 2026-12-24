@@ -245,6 +245,7 @@ static void fake_waiter_entry(void) {
     g_waiter_stage = 1;
     call(psp_nid("sceKernelWaitSema"), g_test_sema, 1, 0 /* no timeout */, 0);
     g_waiter_stage = 2;
+    psp_cpu.r[PSP_REG_V0] = 0;           /* exit status */
 }
 
 static void test_threads(void) {
@@ -267,6 +268,7 @@ static void test_threads(void) {
 
     uint32_t thid = call5(CREATE, 0 /*name*/, ENTRY, 32 /*prio*/, 0x4000 /*stack*/, 0);
     CHECK(thid != 0, "thread created, got 0x%08X", thid);
+    CHECK(call(psp_nid("sceKernelGetThreadExitStatus"), thid, 0, 0, 0) == 0x800201A2u, "a thread that never ran is DORMANT");
 
     /* The caller's context must survive the thread running. */
     psp_cpu.r[PSP_REG_S0] = 0xC0FFEE;
@@ -285,18 +287,20 @@ static void test_threads(void) {
 #endif
 
     CHECK(psp_cpu.r[PSP_REG_S0] == 0xC0FFEE, "caller's registers restored");
+#if PSPRECOMP_REAL_THREADS
+    CHECK(call(psp_nid("sceKernelGetThreadExitStatus"), thid, 0, 0, 0) == 0x800201A4u, "a thread that has not ended is NOT_DORMANT");
+#endif
 
     /* The exit status the thread returned is what a waiter sees -- and waiting
      * is also how the caller gives the CPU away, so the body runs here. */
-    uint32_t out = 0x08802000u;
-    CHECK(call(WAITEND, thid, out, 0, 0) == 0, "wait-for-end succeeds");
+    const uint32_t status = call(WAITEND, thid, 0, 0, 0);
+    CHECK(status == 0x1234, "wait-for-end returns the exit status, got 0x%X", status);
     CHECK(g_thread_ran == 1, "the thread entry ran once the caller gave up the CPU");
     CHECK(g_thread_arg == 7, "argument reached the thread, got %u", g_thread_arg);
     CHECK(g_thread_sp != caller_sp && g_thread_sp != 0,
           "the thread ran on its own stack (0x%08X vs caller 0x%08X)",
           g_thread_sp, caller_sp);
     CHECK((g_thread_sp & 15) == 0, "the thread stack pointer is 16-byte aligned");
-    CHECK(psp_read32(out) == 0x1234, "exit status recorded, got 0x%X", psp_read32(out));
     CHECK(psp_cpu.r[PSP_REG_SP] == caller_sp, "caller's stack pointer restored");
 
     /* Deleting frees the stack. */

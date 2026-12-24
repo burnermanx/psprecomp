@@ -61,7 +61,8 @@ static void worker_entry(void) {
 #endif
 static void handler(void) { deliveries++; }
 
-/* WaitThreadEnd delivers ticks before testing readiness. Creating from that
+/* WaitThreadEnd returns the exit status, as on the PSP; its second argument is a timeout.
+ * It delivers ticks before testing readiness. Creating from that
  * tick must not reuse an ExitDelete record the waiter has not consumed yet. */
 static void reclaim_handler(void) {
     if (stage && !handler_created) handler_created = create();
@@ -74,8 +75,7 @@ static void test_pinned(void) {
     call("sceKernelEnableSubIntr", 1, 2, 0, 0);
     uint32_t id = create();
     REQUIRE(call("sceKernelStartThread", id, 0, 0, 0) == 0);
-    REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 0, 0) == 0);
-    REQUIRE(psp_read32(OUT) == 0x1234);
+    REQUIRE(call("sceKernelWaitThreadEnd", id, 0, 0, 0) == 0x1234);
     REQUIRE(handler_created != 0 && handler_created != id);
     REQUIRE(call("sceKernelDeleteThread", handler_created, 0, 0, 0) == 0);
     psp_threadman_reset();
@@ -87,8 +87,7 @@ static void test_delete(void) {
     for (unsigned i = 0; i < 512; i++) {
         uint32_t id = create();
         REQUIRE(call("sceKernelStartThread", id, 0, 0, 0) == 0);
-        REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 0, 0) == 0);
-        REQUIRE(psp_read32(OUT) == 0x1234);
+        REQUIRE(call("sceKernelWaitThreadEnd", id, 0, 0, 0) == 0x1234);
         REQUIRE(psp_sysmem_free() == before);
         /* No explicit DeleteThread: creation must reap the previous host. */
     }
@@ -106,14 +105,14 @@ static void test_terminate(int pending) {
         REQUIRE(stage == 1);
     }
     REQUIRE(call("sceKernelTerminateThread", id, 0, 0, 0) == 0);
-    REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 0, 0) == 0);
-    REQUIRE(psp_read32(OUT) == SCE_KERNEL_ERROR_THREAD_TERMINATED);
+    REQUIRE(call("sceKernelWaitThreadEnd", id, 0, 0, 0) == SCE_KERNEL_ERROR_THREAD_TERMINATED);
     REQUIRE(stage == (pending ? 0u : 1u));
     finish = 1;
     for (unsigned i = 0; i < 8; i++) psp_threadman_yield();
     REQUIRE(stage == (pending ? 0u : 1u));
-    REQUIRE(call("sceKernelGetThreadExitStatus", id, OUT, 0, 0) == 0);
-    REQUIRE(psp_read32(OUT) == SCE_KERNEL_ERROR_THREAD_TERMINATED);
+    psp_write32(OUT, 0x5A5A);       /* a leftover in a1 is not a place to write to */
+    REQUIRE(call("sceKernelGetThreadExitStatus", id, OUT, 0, 0) == SCE_KERNEL_ERROR_THREAD_TERMINATED);
+    REQUIRE(psp_read32(OUT) == 0x5A5A);
     REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
 #else
     /* Inline StartThread cannot be terminated concurrently. Its completed
@@ -123,8 +122,7 @@ static void test_terminate(int pending) {
     uint32_t id = create();
     REQUIRE(call("sceKernelStartThread", id, 0, 0, 0) == 0);
     REQUIRE(call("sceKernelTerminateThread", id, 0, 0, 0) == 0);
-    REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 0, 0) == 0);
-    REQUIRE(psp_read32(OUT) == 0x55);
+    REQUIRE(call("sceKernelWaitThreadEnd", id, 0, 0, 0) == 0x55);
     REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
 #endif
 }
@@ -154,8 +152,7 @@ static void test_reset(void) {
         for (unsigned i = 0; i < 32; i++) {
             uint32_t id = create();
             REQUIRE(call("sceKernelStartThread", id, 0, 0, 0) == 0);
-            REQUIRE(call("sceKernelWaitThreadEnd", id, OUT, 0, 0) == 0);
-            REQUIRE(psp_read32(OUT) == 0x55);
+            REQUIRE(call("sceKernelWaitThreadEnd", id, 0, 0, 0) == 0x55);
             /* Deliberately do NOT delete: reset must join these hosts before
              * destroying their synchronization objects and reusing records. */
         }

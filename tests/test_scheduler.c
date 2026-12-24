@@ -82,8 +82,7 @@ int main(void) {
         psp_write32(0x08809000u, 0xC0FFEEu); /* work posted AFTER StartThread */
         REQUIRE(call("sceKernelSignalSema", sema, 4, 0, 0) == 0);
         for (uint32_t i = 0; i < 4; i++) {
-            REQUIRE(call("sceKernelWaitThreadEnd", ids[i], 0x08809004u, 0, 0) == 0);
-            REQUIRE(psp_read32(0x08809004u) == i + 1);
+            REQUIRE(call("sceKernelWaitThreadEnd", ids[i], 0, 0, 0) == i + 1);
             REQUIRE(call("sceKernelDeleteThread", ids[i], 0, 0, 0) == 0);
         }
 #if PSPRECOMP_REAL_THREADS
@@ -96,8 +95,7 @@ int main(void) {
     uint32_t id = create(0x08801040u);
     for (int i = 0; i < 8; i++) {
         REQUIRE(call("sceKernelStartThread", id, 0, 0, 0) == 0);
-        REQUIRE(call("sceKernelWaitThreadEnd", id, 0x08809004u, 0, 0) == 0);
-        REQUIRE(psp_read32(0x08809004u) == 0x55AAu);
+        REQUIRE(call("sceKernelWaitThreadEnd", id, 0, 0, 0) == 0x55AAu);
     }
     REQUIRE(call("sceKernelDeleteThread", id, 0, 0, 0) == 0);
     REQUIRE(psp_sysmem_free() == free_before);

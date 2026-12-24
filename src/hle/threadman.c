@@ -1729,9 +1729,7 @@ static void hle_WaitThreadEnd(void) { wait_thread_end(); }
 static void hle_GetThreadExitStatus(void) {
     psp_thread *t = find_thread(psp_arg(0));
     if (!t) { psp_ret(SCE_KERNEL_ERROR_ILLEGAL_THID); return; }
-    uint32_t out = psp_arg(1);
-    if (out) psp_write32(out, t->exit_status);
-    psp_ret(SCE_KERNEL_ERROR_OK);
+    psp_ret(t->exited || t->state == TH_DORMANT ? t->exit_status : SCE_KERNEL_ERROR_NOT_DORMANT);   /* one argument: the status is the result */
 }
 
 static void hle_GetThreadId(void) { psp_ret(g_current ? g_current->uid : 0); }

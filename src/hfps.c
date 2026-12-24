@@ -1,6 +1,7 @@
 /* See include/psprecomp/hfps.h. */
 #include "psprecomp/hfps.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,12 +26,45 @@ uint64_t hfps_key(uint64_t state, uint32_t nverts, float w, float h, float u0, f
 
 static float absf(float a) { return a < 0 ? -a : a; }
 
+/* shortcut: one mark per 32 bytes of a 128 KiB window of the display list; a frame of lane quads (96 bytes of vertices each) past that needs a real table */
+#define MARKS   4096u
+#define MARK_TOL 0.07f        /* the renderer keeps 1/16 px of the vertices */
+int hfps_exact = 0;
+static hfps_mark g_marks[MARKS];
+static pthread_mutex_t g_marks_m = PTHREAD_MUTEX_INITIALIZER;      /* the guest puts, the GE thread takes */
+
+void hfps_mark_put(const hfps_mark *m) {
+    pthread_mutex_lock(&g_marks_m);
+    g_marks[(m->vaddr & 0x0FFFFFFFu) >> 5 & (MARKS - 1)] = *m;
+    pthread_mutex_unlock(&g_marks_m);
+}
+
+int hfps_mark_take(uint32_t vaddr, float x0, float y0, float x1, float y1, hfps_place *out) {
+    if (!hfps_exact || !vaddr) return 0;
+    pthread_mutex_lock(&g_marks_m);
+    hfps_mark *m = &g_marks[(vaddr & 0x0FFFFFFFu) >> 5 & (MARKS - 1)];
+    const int ok = m->vaddr && !((m->vaddr ^ vaddr) & 0x0FFFFFFFu) && absf(m->x0 - x0) < MARK_TOL && absf(m->y0 - y0) < MARK_TOL &&
+                   absf(m->x1 - x1) < MARK_TOL && absf(m->y1 - y1) < MARK_TOL;
+    if (ok) { *out = m->at; m->vaddr = 0; }
+    pthread_mutex_unlock(&g_marks_m);
+    return ok;
+}
+
+void hfps_place_at(const hfps_place *p, float vb, float out[2]) {
+    for (int i = 0; i < 2; i++) {
+        float y = p->y[i] + p->vy * vb;
+        if (y > p->hi[i]) y = p->hi[i];
+        out[i] = y < p->lo ? p->lo : y;
+    }
+    if (out[1] < out[0]) out[1] = out[0];
+}
+
 int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const hfps_motion *mo, int generic) {
     /* shortcut: fixed scratch, one planner at a time (the guest thread, under the journal lock) */
     static int16_t head[HASH_SIZE], next[MAX_UNITS], match_prev[MAX_UNITS];
     static uint8_t claimed[MAX_UNITS], done[MAX_UNITS];
     for (int i = 0; i < ncur; i++) { cur[i].sx = cur[i].sy = 0; cur[i].has_d = 0; cur[i].lane = 0; cur[i].dx = cur[i].dy = 0; cur[i].eff = 0; cur[i].grow = 0; cur[i].capy = 0; match_prev[i] = -1; }
-    const int lane_on = mo && mo->active && mo->vy > 0.05f;
+    const int lane_on = !hfps_exact && mo && mo->active && mo->vy > 0.05f;
     if (!prev || nprev <= 0 || ncur <= 0 || (!lane_on && !generic)) return 0;
     if (nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
     for (int i = 0; i < HASH_SIZE; i++) head[i] = -1;
@@ -245,9 +279,9 @@ int hfps_effects(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev,
     if (!prev || nprev <= 0 || nprev > MAX_UNITS || ncur > MAX_UNITS) return 0;
     int nc = 0, np = 0, n = 0;
     for (int i = 0; i < ncur; i++)
-        if (!cur[i].lane && cur[i].sx == 0.f && cur[i].sy == 0.f && cur[i].ekey) ec[nc++] = (fx_ent){ cur[i].ekey, i };
+        if (!cur[i].exact && !cur[i].lane && cur[i].sx == 0.f && cur[i].sy == 0.f && cur[i].ekey) ec[nc++] = (fx_ent){ cur[i].ekey, i };
     for (int i = 0; i < nprev; i++)
-        if (!prev[i].lane && prev[i].ekey) ep[np++] = (fx_ent){ prev[i].ekey, i };
+        if (!prev[i].exact && !prev[i].lane && prev[i].ekey) ep[np++] = (fx_ent){ prev[i].ekey, i };
     qsort(ec, (size_t)nc, sizeof *ec, fx_cmp);
     qsort(ep, (size_t)np, sizeof *ep, fx_cmp);
     int a = 0, b = 0;

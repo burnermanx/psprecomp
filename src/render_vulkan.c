@@ -300,6 +300,7 @@ typedef struct {
     int nmov;
     hfps_motion mo;
     uint64_t t_pub_us;
+    int64_t clk_us;                 /* dp_us() - psp_clock_us() at the publish */
     uint64_t vb;                    /* the guest vblank it was published at */
 } xj_t;
 static xj_t            g_xj[2];
@@ -4028,6 +4029,7 @@ static void xj_record(const vk_draw_cmd *c) {
         u->key = hfps_key(state, cnt, x1 - x0, y1 - y0, dst[o].u, dst[o].v);
         u->skey = hfps_key(state, cnt, 0.f, 0.f, 0.f, 0.f);
         u->ekey = hfps_key(state, cnt, u1 - u0, v1 - v0, u0, v0);
+        if (hfps_exact && n <= 12) u->exact = (uint8_t)hfps_mark_take(u->vaddr, x0, y0, x1, y1, &u->at);
     }
     if (j->nu >= XJ_MAX_UNITS && n > 0) j->overflow = 1;
     j->nv += n;

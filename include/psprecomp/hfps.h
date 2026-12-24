@@ -11,6 +11,10 @@
  *     is that speed (vy, pixels per vblank, downwards) moves at vy exactly; it is cut at the judgment line;
  *   - anything else (menus), only with `generic`: a unit that moved by the same step in two frames in a
  *     row keeps moving by it. The rest repeats.
+ *
+ * A host that knows the chart need not have its notes guessed: it marks each quad of the lane as the game writes it
+ * (hfps_mark) with where its edges are at an exact time, and the presenter puts them where they are when the screen
+ * shows the picture. With hfps_exact on, nothing is taken for a note but what is marked.
  */
 #ifndef PSPRECOMP_HFPS_H
 #define PSPRECOMP_HFPS_H
@@ -18,6 +22,19 @@
 #include <stdint.h>
 
 typedef struct { float x, y, z; uint32_t rgba; float u, v; } hfps_vtx;   /* the renderer's vertex */
+
+/* Where a quad's top (0) and bottom (1) edges are: y + vy * vblanks since t_us, kept within lo..hi. */
+typedef struct {
+    float    y[2], hi[2], lo;   /* 480x272 pixels */
+    float    vy;                /* pixels per guest vblank, downwards */
+    uint64_t t_us;              /* the psp_clock_us() that y is for */
+} hfps_place;
+
+typedef struct {
+    uint32_t vaddr;             /* guest address of the quad's first vertex */
+    float    x0, y0, x1, y1;    /* the rectangle the game wrote there: an address used again by something else is not taken for the note */
+    hfps_place at;
+} hfps_mark;
 
 typedef struct {
     uint64_t key;               /* identity: texture, state, size, texture coordinates */
@@ -34,6 +51,8 @@ typedef struct {
     uint8_t  grow;              /* round 42e3: a long note's body cut by the lane's edge: 1 = its top edge (y0) moves and the bottom stays, 2 = the bottom edge (y1) moves and the top stays; only the moving edge's vertices are shifted (sy per vblank); 3 (round 0.3.1) = both edges move but the bottom one stops at `capy` (a body about to reach the lane's bottom clamp) */
     float    capy;              /* grow 3: the lane's bottom clamp, pixels */
     uint32_t vaddr;             /* guest address of the first vertex of its draw */
+    uint8_t  exact;             /* marked by the host: `at` says where it is, the planner leaves it alone */
+    hfps_place at;
 } hfps_unit;
 
 typedef struct {
@@ -45,6 +64,14 @@ typedef struct {
 /* Decide the steps of `cur` from `prev` (the frame before; NULL or 0 units = none). Returns how many
  * units got a step. Units are matched by key, nearest step first. */
 int hfps_plan(hfps_unit *cur, int ncur, const hfps_unit *prev, int nprev, const hfps_motion *mo, int generic);
+
+/* The host's side, any guest thread: hfps_exact = 1 while it marks its lane, then one hfps_mark_put per quad before the GE draws it. */
+extern int hfps_exact;
+void hfps_mark_put(const hfps_mark *m);
+/* The renderer's side: the mark of a quad drawn from `vaddr` as this rectangle, once. 0 = not marked. */
+int hfps_mark_take(uint32_t vaddr, float x0, float y0, float x1, float y1, hfps_place *out);
+/* The two edges `vb` guest vblanks after at.t_us. */
+void hfps_place_at(const hfps_place *p, float vb, float out[2]);
 
 /* Effects (round 42c): which units of `cur` are the same sprite as one of `prev` whose position, size or colour
  * changed (the judgment, the combo), and so can be drawn between the two frames. A key must occur as many times in

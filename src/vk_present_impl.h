@@ -163,11 +163,11 @@ static void dp_wait_shown(void) {
     pthread_mutex_unlock(&g_pw_m);
 }
 
-/* Diagnostic: EMOTIONALSENSE_PHASE_LOG=<file>. "P <id> <acquire us> <journal vblank> <phase> <journal publish us> <why raw, or -> <guest vblank shown>" per present (phase -1 for a
+/* Diagnostic: EMOTIONALSENSE_PHASE_LOG=<file>. "P <id> <acquire us> <journal vblank> <phase> <journal publish us> <why raw, or -> <guest vblank shown> <marked notes' vblanks since their mark>" per present (phase -1 for a
  * raw frame), "S <id> <us>" when present_wait says the screen showed it (needs EMOTIONALSENSE_PRESENT_WAIT=1). scripts/measure_phase.py. */
 static FILE *g_phl;
 static uint64_t g_phl_acq, g_phl_tp, g_phl_jvb;
-static float g_phl_phi = -1.f;
+static float g_phl_phi = -1.f, g_phl_vb;     /* g_phl_vb: the marked notes' vblanks since their mark */
 static int g_phl_grid;
 /* Round 42e2: the last extrapolated image stays in g_xf_color. When a guest frame arrives whose journal has no movers (a frame between two
  * note rows, a sprite set the planner could not match: ready is 0), the present is not the raw frame, which is 1.5-2 frames behind the
@@ -434,6 +434,18 @@ static void xf_copy(VkCommandBuffer cb, VkImage src, VkImage dst, VkImageAspectF
 
 /* The guest thread, at the publish, with g_xj_m held and the colour target already a transfer source: the
  * journal of the frame becomes the presentable one. */
+/* The lane is seen a steady time behind the song (the guest's frame, the GE's work, the fraction of a tick the game drops): that delay,
+ * averaged, is kept for the marked notes too, so that switching them on moves nothing against the audio offset the player has set. */
+static double g_mk_delay; static int g_mk_n; static uint64_t g_mk_vb;
+static void xj_mark_delay(const xj_t *r, const hfps_unit *u, uint64_t vb) {
+    const double d = (double)((int64_t)r->t_pub_us - r->clk_us - (int64_t)u->at.t_us) + (double)((u->at.y[0] - u->y0) / u->at.vy) * 16683.0;
+    if (vb - g_mk_vb > 120) g_mk_n = 0;
+    g_mk_vb = vb;
+    if (d < 0 || d > 60000) return;            /* a frame that waited on something is no measure */
+    if (g_mk_n < 256) g_mk_n++;
+    g_mk_delay += (d - g_mk_delay) / g_mk_n;
+}
+
 static void xj_publish(uint64_t vb) {
     xj_t *r = &g_xj[g_xj_r], *p = &g_xj[g_xj_r ^ 1];
     const int prev_ok = g_xj_pubs > 0 && !p->overflow && p->nv > 0 && p->scene == (uint32_t)psp_scene_now();
@@ -455,7 +467,9 @@ static void xj_publish(uint64_t vb) {
         }
     }
     if (psp_perf_on && r->nfx) { psp_perf_add(PSP_PERF_HFPS_FX_UNITS, (uint64_t)r->nfx); psp_perf_count(PSP_PERF_HFPS_FX_FRAMES); }
-    int repeated_lane = r->nmov > 0 && prev_ok && p->nmov > 0 && r->mo.active && p->mo.active && vb > p->vb && vb - p->vb <= 2;
+    const hfps_unit *mk = NULL;
+    for (int i = 0; i < r->nu; i++) if (r->u[i].exact) { r->u[i].sx = r->u[i].sy = 0; r->nmov++; if (!mk && r->u[i].at.vy > 0.2f && r->u[i].at.y[0] > r->u[i].at.lo + 8.f && r->u[i].at.y[0] < r->u[i].at.hi[0]) mk = &r->u[i]; }
+    int repeated_lane = !hfps_exact && r->nmov > 0 && prev_ok && p->nmov > 0 && r->mo.active && p->mo.active && vb > p->vb && vb - p->vb <= 2;
     if (repeated_lane) {
         for (int i = 0; i < r->nu; i++) {
             const hfps_unit *u = &r->u[i];
@@ -469,16 +483,20 @@ static void xj_publish(uint64_t vb) {
         r->t_pub_us = dp_us();
         r->vb = vb;
     }
+    r->clk_us = (int64_t)dp_us() - (int64_t)psp_clock_us();
+    if (mk) xj_mark_delay(r, mk, vb);
     if (g_xj_log && (r->nmov || r->nfx || g_xj_log_all)) {
         fprintf(g_xj_log, "F %llu %d %.4f %.2f %d\n", (unsigned long long)vb, r->nmov, (double)r->mo.vy, (double)r->mo.line_y, r->nfx);
         for (int i = 0; i < r->nu; i++) {
             const hfps_unit *u = &r->u[i];
-            if (u->sx == 0 && u->sy == 0 && !u->eff && !g_xj_log_all) continue;
+            if (u->sx == 0 && u->sy == 0 && !u->eff && !u->exact && !g_xj_log_all) continue;
             int slot = -1;
             for (int k = 0; k < r->nc; k++) if (u->first >= r->c[k].first && u->first < r->c[k].first + r->c[k].count) { slot = r->c[k].tex_slot; break; }
             fprintf(g_xj_log, "U %llu %08x %.3f %.3f %.3f %.3f %.3f %.3f %d %d %.3f %.3f %d %d %08x\n", (unsigned long long)vb,
                     slot >= 0 ? g_tex_cache[slot].tex_addr : 0u, (double)u->x0, (double)u->y0, (double)u->x1, (double)u->y1,
                     (double)u->sx, (double)u->sy, (int)u->lane, (int)u->has_d, (double)u->dx, (double)u->dy, (int)u->eff, (int)u->grow, u->vaddr);
+            if (u->exact) fprintf(g_xj_log, "M %llu %08x %.4f %.4f %.3f %.3f %.3f %.5f %llu\n", (unsigned long long)vb, u->vaddr, (double)u->at.y[0],
+                                  (double)u->at.y[1], (double)u->at.hi[0], (double)u->at.hi[1], (double)u->at.lo, (double)u->at.vy, (unsigned long long)u->at.t_us);
         }
         fflush(g_xj_log);
     }
@@ -1045,20 +1063,32 @@ static void dp_write_shot_cut(const uint8_t *shot, int ew, int eh, int dx, int d
 }
 
 /* The presenter's extra frame: the presentable journal's frame drawn again from the base it started from with
- * its movers `phi` vblanks on. Takes g_xj_m and keeps it on success (the caller releases it after the submit:
+ * its movers `phi` vblanks on, and the marked notes where they are at `shown_at` (dp_us). Takes g_xj_m and keeps it on success (the caller releases it after the submit:
  * the publish must not change the base or the journal in between). Returns the image holding it, as a transfer
  * source, or NULL (then the lock is not held). */
-static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi, float tfx) {
+static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi, float tfx, uint64_t shown_at) {
     pthread_mutex_lock(&g_xj_m);
     xj_t *j = &g_xj[g_xj_r ^ 1];
     if (!__atomic_load_n(&g_xj_ready, __ATOMIC_ACQUIRE) || j->id != g_xj_pub_id || j->overflow || j->nv == 0 || g_xj_pubs < 2) {
         pthread_mutex_unlock(&g_xj_m);
         return NULL;
     }
+    static uint64_t shown_last;     /* an estimate of the screen's time a little before the last one does not move the notes up */
+    if (shown_at < shown_last && shown_last - shown_at < 50000u) shown_at = shown_last;
+    shown_last = shown_at;
     vk_vertex *dst = g_xf_vptr + (size_t)slot * XJ_MAX_VERTS;
     memcpy(dst, j->v, (size_t)j->nv * sizeof(vk_vertex));
     for (int i = 0; i < j->nu; i++) {
         const hfps_unit *u = &j->u[i];
+        if (u->exact) {
+            float vb = (float)(((double)((int64_t)shown_at - j->clk_us - (int64_t)u->at.t_us) - g_mk_delay) / 16683.0), y[2];
+            vb = vb < -1.f ? -1.f : vb > 4.f ? 4.f : vb;       /* a stalled game does not carry its notes away */
+            g_phl_vb = vb;
+            hfps_place_at(&u->at, vb, y);
+            const float mid = 0.5f * (u->y0 + u->y1);
+            for (uint32_t k = 0; k < u->count; k++) dst[u->first + k].y = y[dst[u->first + k].y > mid];
+            continue;
+        }
         if (u->sx == 0.f && u->sy == 0.f) continue;
         float sh[2];
         hfps_shift(u, &j->mo, phi, sh);
@@ -1269,7 +1299,7 @@ static int dp_present_locked(int refit, float phi) {
         return -1;
     }
 
-    g_phl_phi = -1.f;
+    g_phl_phi = -1.f; g_phl_vb = 0.f;
     g_phl_acq = dp_us();
     if (extra) {
         /* The phase at the moment the picture reaches the screen: on a FIFO swapchain the acquire returns when the
@@ -1395,7 +1425,7 @@ static int dp_present_locked(int refit, float phi) {
     VkImage cur = g_front_img;
     int xj_locked = 0, did_extra = 0;
     if (extra) {
-        VkImage x = dp_record_extra(cb, f, phi, tfx);
+        VkImage x = dp_record_extra(cb, f, phi, tfx, g_phs_at);
         if (x) {
             cur = x; xj_locked = 1; did_extra = 1;
             g_xf_valid = 1; g_xf_holds = 0; g_xf_jvb = jvb_shown; g_xf_phi = phi; g_xf_scene = psp_scene_now(); g_xf_T = g_phs_T; g_xf_at = g_phs_at;
@@ -1549,8 +1579,8 @@ static int dp_present_locked(int refit, float phi) {
     }
     g_dp_frame++;
     if (g_phl && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
-        fprintf(g_phl, "P %llu %llu %llu %.4f %llu %s %llu\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
-                (unsigned long long)g_phl_jvb, (double)g_phl_phi, (unsigned long long)g_phl_tp, hold ? "hold" : extra && !did_extra ? "no-journal" : *g_phl_why ? g_phl_why : "-", (unsigned long long)fvb);
+        fprintf(g_phl, "P %llu %llu %llu %.4f %llu %s %llu %.4f\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
+                (unsigned long long)g_phl_jvb, (double)g_phl_phi, (unsigned long long)g_phl_tp, hold ? "hold" : extra && !did_extra ? "no-journal" : *g_phl_why ? g_phl_why : "-", (unsigned long long)fvb, (double)g_phl_vb);
     g_presented_vb = fvb;
     g_ov_gen_done = g_ov_gen_try; g_ov_gen_on = g_ov_try_on;     /* queued: the layer on the GPU is the one of this generation */
     if (ov_on && ov_fresh) {

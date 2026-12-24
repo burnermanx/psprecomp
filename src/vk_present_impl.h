@@ -436,11 +436,9 @@ static void xf_copy(VkCommandBuffer cb, VkImage src, VkImage dst, VkImageAspectF
  * journal of the frame becomes the presentable one. */
 /* The lane is seen a steady time behind the song (the guest's frame, the GE's work, the fraction of a tick the game drops): that delay,
  * averaged, is kept for the marked notes too, so that switching them on moves nothing against the audio offset the player has set. */
-static double g_mk_delay; static int g_mk_n; static uint64_t g_mk_vb;
-static void xj_mark_delay(const xj_t *r, const hfps_unit *u, uint64_t vb) {
+static double g_mk_delay; static int g_mk_n;
+static void xj_mark_delay(const xj_t *r, const hfps_unit *u) {
     const double d = (double)((int64_t)r->t_pub_us - r->clk_us - (int64_t)u->at.t_us) + (double)((u->at.y[0] - u->y0) / u->at.vy) * 16683.0;
-    if (vb - g_mk_vb > 120) g_mk_n = 0;
-    g_mk_vb = vb;
     if (d < 0 || d > 60000) return;            /* a frame that waited on something is no measure */
     if (g_mk_n < 256) g_mk_n++;
     g_mk_delay += (d - g_mk_delay) / g_mk_n;
@@ -484,7 +482,7 @@ static void xj_publish(uint64_t vb) {
         r->vb = vb;
     }
     r->clk_us = (int64_t)dp_us() - (int64_t)psp_clock_us();
-    if (mk) xj_mark_delay(r, mk, vb);
+    if (mk) xj_mark_delay(r, mk);
     if (g_xj_log && (r->nmov || r->nfx || g_xj_log_all)) {
         fprintf(g_xj_log, "F %llu %d %.4f %.2f %d\n", (unsigned long long)vb, r->nmov, (double)r->mo.vy, (double)r->mo.line_y, r->nfx);
         for (int i = 0; i < r->nu; i++) {
@@ -1083,7 +1081,7 @@ static VkImage dp_record_extra(VkCommandBuffer cb, uint32_t slot, float phi, flo
         if (u->exact) {
             float vb = (float)(((double)((int64_t)shown_at - j->clk_us - (int64_t)u->at.t_us) - g_mk_delay) / 16683.0), y[2];
             vb = vb < -1.f ? -1.f : vb > 4.f ? 4.f : vb;       /* a stalled game does not carry its notes away */
-            g_phl_vb = vb;
+            g_phl_vb = vb; g_phl_jvb = j->vb;
             hfps_place_at(&u->at, vb, y);
             const float mid = 0.5f * (u->y0 + u->y1);
             for (uint32_t k = 0; k < u->count; k++) dst[u->first + k].y = y[dst[u->first + k].y > mid];

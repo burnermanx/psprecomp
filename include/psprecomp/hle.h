@@ -234,6 +234,9 @@ void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay);
  * trigger = X 255, both = centre, and a moved physical stick wins. */
 #define PSP_TRIG_LEFT  1u
 #define PSP_TRIG_RIGHT 2u
+/* bit 2: the stick turns, one of its four directions per read of the pad (the most a game can see); it wins over the stick. */
+#define PSP_STICK_SPIN 4u
+int psp_ctrl_stick_spinning(void);      /* the last read of the pad found it turning */
 void psp_ctrl_set_ex(uint32_t buttons, uint8_t ax, uint8_t ay, uint32_t triggers, int stick_moved);
 void psp_ctrl_set_trigger_hook(int (*as_stick_now)(void));
 

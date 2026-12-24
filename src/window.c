@@ -256,6 +256,7 @@ int psp_window_set_key(const char *a, const char *k) { (void)a; (void)k; return 
 void psp_window_keymap_reset(void) {}
 int psp_window_key_name(const char *a, char *b, size_t n) { (void)a; if (n) b[0] = 0; return -1; }
 const char *psp_window_action_name(int i) { (void)i; return NULL; }
+int psp_window_set_default_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
 int psp_window_set_keymap(const char *s) { (void)s; return 0; }
 int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
 void psp_window_capture(int on) { (void)on; }
@@ -299,6 +300,35 @@ void psp_window_direct_state(int state) { (void)state; }
 #include <SDL_vulkan.h>
 #include <stdatomic.h>
 #include "vrr_probe.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+/* Windows opens a question over the game when Shift is held for 8 s or pressed 5 times (the shortcuts of Filter, Sticky and Toggle
+ * Keys): off while the game has the keyboard, back as the player had them after. Someone who uses one of them keeps it. */
+static void shift_shortcuts(int game_has_keyboard) {
+    static int off;
+    static STICKYKEYS sk; static TOGGLEKEYS tk; static FILTERKEYS fk;
+    if (off == game_has_keyboard) return;
+    off = game_has_keyboard;
+    if (off) {
+        sk.cbSize = sizeof sk; tk.cbSize = sizeof tk; fk.cbSize = sizeof fk;
+        if (!SystemParametersInfoA(SPI_GETSTICKYKEYS, sizeof sk, &sk, 0)) sk.dwFlags = SKF_STICKYKEYSON;
+        if (!SystemParametersInfoA(SPI_GETTOGGLEKEYS, sizeof tk, &tk, 0)) tk.dwFlags = TKF_TOGGLEKEYSON;
+        if (!SystemParametersInfoA(SPI_GETFILTERKEYS, sizeof fk, &fk, 0)) fk.dwFlags = FKF_FILTERKEYSON;
+    }
+    STICKYKEYS s = sk; TOGGLEKEYS k = tk; FILTERKEYS f = fk;
+    if (off) {
+        s.dwFlags &= ~(DWORD)(SKF_HOTKEYACTIVE | SKF_CONFIRMHOTKEY);
+        k.dwFlags &= ~(DWORD)(TKF_HOTKEYACTIVE | TKF_CONFIRMHOTKEY);
+        f.dwFlags &= ~(DWORD)(FKF_HOTKEYACTIVE | FKF_CONFIRMHOTKEY);
+    }
+    if (!(sk.dwFlags & SKF_STICKYKEYSON)) SystemParametersInfoA(SPI_SETSTICKYKEYS, sizeof s, &s, 0);
+    if (!(tk.dwFlags & TKF_TOGGLEKEYSON)) SystemParametersInfoA(SPI_SETTOGGLEKEYS, sizeof k, &k, 0);
+    if (!(fk.dwFlags & FKF_FILTERKEYSON)) SystemParametersInfoA(SPI_SETFILTERKEYS, sizeof f, &f, 0);
+}
+#else
+static void shift_shortcuts(int game_has_keyboard) { (void)game_has_keyboard; }
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
 #endif
@@ -357,22 +387,22 @@ static int host_input_enabled(void) {
  * names are SDL key names (the layout's character, so "z" is where the player's Z is).
  * SDL_SCANCODE_UNKNOWN = no key. */
 enum { A_UP, A_DOWN, A_LEFT, A_RIGHT, A_CROSS, A_CIRCLE, A_SQUARE, A_TRIANGLE, A_L, A_R,
-       A_START, A_SELECT, A_STICK_L, A_STICK_R, A_TRIG_L, A_TRIG_R, A_COUNT };
+       A_START, A_SELECT, A_STICK_L, A_STICK_R, A_TRIG_L, A_TRIG_R, A_SPIN, A_COUNT };
 static const char *const k_act_name[A_COUNT] = {
     "up", "down", "left", "right", "cross", "circle", "square", "triangle", "l", "r",
-    "start", "select", "stick_left", "stick_right", "trigger_left", "trigger_right" };
+    "start", "select", "stick_left", "stick_right", "trigger_left", "trigger_right", "stick_spin" };
 static const uint32_t k_act_bit[A_COUNT] = { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_CROSS, B_CIRCLE,
-    B_SQUARE, B_TRIANGLE, B_L, B_R, B_START, B_SELECT, 0, 0, 0, 0 };
-static const SDL_Scancode k_def[A_COUNT] = {
+    B_SQUARE, B_TRIANGLE, B_L, B_R, B_START, B_SELECT, 0, 0, 0, 0, 0 };
+static SDL_Scancode k_def[A_COUNT] = {
     SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
     SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_Q, SDL_SCANCODE_W,
     SDL_SCANCODE_RETURN, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_E, SDL_SCANCODE_R,
-    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
+    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
 static SDL_Scancode g_keys[A_COUNT] = {
     SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
     SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_Q, SDL_SCANCODE_W,
     SDL_SCANCODE_RETURN, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_E, SDL_SCANCODE_R,
-    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
+    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
 static atomic_int g_capture;        /* 1: the next key press goes to g_cap_sc, not to the game */
 static atomic_int g_cap_sc;
 static int g_cap_held;              /* the key just captured stays out of the game until it is let go */
@@ -415,13 +445,19 @@ int psp_window_set_key(const char *action, const char *key) {
     const int a = act_index(action), sc = name_sc(key);
     if (a < 0 || sc < 0 || (key && strchr(key, ','))) return -1;   /* a comma cannot be written in "cross=z,circle=x" */
     if (reserved_sc(sc)) return -2;
-    if (sc == 0 && a < A_TRIG_L) return -1;                 /* only the triggers may be unbound */
+    if (sc == 0 && a < A_TRIG_L) return -1;                 /* only the triggers and the spin may be unbound */
     for (int i = 0; sc && i < A_COUNT; i++)
         if (i != a && (int)g_keys[i] == sc) g_keys[i] = g_keys[a];   /* conflict: the two swap */
     g_keys[a] = (SDL_Scancode)sc;
     return 0;
 }
 void psp_window_keymap_reset(void) { memcpy(g_keys, k_def, sizeof g_keys); }
+int psp_window_set_default_key(const char *action, const char *key) {
+    const int a = act_index(action), sc = name_sc(key);
+    if (a < 0 || sc < 0 || reserved_sc(sc)) return -1;
+    k_def[a] = (SDL_Scancode)sc;
+    return 0;
+}
 int psp_window_key_name(const char *action, char *buf, size_t n) {
     const int a = act_index(action);
     if (a < 0) { if (n) buf[0] = 0; return -1; }
@@ -550,6 +586,10 @@ uint32_t psp_window_keymap_bits(const uint8_t *ks, int alt, int *stick_dir, uint
     if (trig) {
         if (g_keys[A_TRIG_L] && ks[g_keys[A_TRIG_L]]) *trig |= PSP_TRIG_LEFT;
         if (g_keys[A_TRIG_R] && ks[g_keys[A_TRIG_R]]) *trig |= PSP_TRIG_RIGHT;
+        const int spin = g_keys[A_SPIN];
+        int other = spin == SDL_SCANCODE_LSHIFT ? SDL_SCANCODE_RSHIFT : spin == SDL_SCANCODE_RSHIFT ? SDL_SCANCODE_LSHIFT : 0;
+        for (int i = 0; i < A_COUNT; i++) if ((int)g_keys[i] == other) other = 0;
+        if ((spin && ks[spin]) || (other && ks[other])) *trig |= PSP_STICK_SPIN;
     }
     return b;
 }
@@ -1612,7 +1652,9 @@ static int window_main(void *arg) {
                 bp |= b; trig |= t;
                 if (b || t) atomic_store(&g_pad_kind, pad_kind(gcs[i]));   /* the last one to press */
             }
-            if (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) {
+            const int focus = (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0;
+            shift_shortcuts(focus);
+            if (focus) {
                 int sd = 0;
                 bk = keyboard(&sd, &trig);
                 if (!moved && sd) ax = sd > 0 ? 255 : 0;
@@ -1637,6 +1679,7 @@ static int window_main(void *arg) {
         }
         SDL_Delay(1);
     }
+    shift_shortcuts(0);
     atomic_store(&g_closed, 1);
     psp_display_wake();
     SDL_WaitThread(pt, NULL);
@@ -1755,6 +1798,7 @@ int psp_window_set_key(const char *a, const char *k) { (void)a; (void)k; return 
 void psp_window_keymap_reset(void) {}
 int psp_window_key_name(const char *a, char *b, size_t n) { (void)a; if (n) b[0] = 0; return -1; }
 const char *psp_window_action_name(int i) { (void)i; return NULL; }
+int psp_window_set_default_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
 int psp_window_set_keymap(const char *s) { (void)s; return 0; }
 int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
 void psp_window_capture(int on) { (void)on; }

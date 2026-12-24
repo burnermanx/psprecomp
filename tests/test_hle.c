@@ -966,6 +966,14 @@ static void test_ctrl_triggers(void) {
     psp_ctrl_set_ex(0, 40, 128, PSP_TRIG_RIGHT, 1);
     call(0x1F803938u, buf, 1, 0, 0);
     CHECK(psp_read8(buf + 8) == 40, "a moved physical stick wins");
+    int seen = 0;
+    psp_ctrl_set_ex(0x4000u, 40, 128, PSP_STICK_SPIN, 1);
+    for (int i = 0; i < 4; i++) {
+        call(0x1F803938u, buf, 1, 0, 0);
+        const int x = psp_read8(buf + 8), y = psp_read8(buf + 9);
+        seen |= x == 255 && y == 128 ? 1 : x == 128 && y == 255 ? 2 : x == 0 && y == 128 ? 4 : x == 128 && y == 0 ? 8 : 16;
+    }
+    CHECK(seen == 15 && psp_read32(buf + 4) == 0x4000u, "spin: a new direction on every read, all four in four, buttons kept");
     psp_ctrl_set_trigger_hook(NULL);
     psp_ctrl_set(0, 128, 128);
 }

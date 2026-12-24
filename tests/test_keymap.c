@@ -1,4 +1,5 @@
 /* Keyboard map: parse, serialise, swap on conflict, reserved keys, remapped press -> button. */
+#include "psprecomp/hle.h"
 #include "psprecomp/window.h"
 #include <SDL.h>
 #include <stdio.h>
@@ -39,6 +40,21 @@ int main(void) {
     psp_window_keymap_bits(ks, 0, &sd, &trig); REQUIRE(trig != 0);
     memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_R] = 1;
     psp_window_keymap_bits(ks, 0, &sd, NULL); REQUIRE(sd == 1);
+    /* the spin: no key unless the game gives it one; on a Shift, either Shift, but not one that another action holds */
+    REQUIRE(!strcmp(key("stick_spin"), "none") && !strcmp(psp_window_action_name(16), "stick_spin") && !psp_window_action_name(17));
+    REQUIRE(psp_window_set_default_key("stick_spin", "Shift") == 0 && psp_window_set_default_key("stick_spin", "Escape") == -1);
+    REQUIRE(psp_window_set_key("stick_spin", "Right Shift") == 0);
+    for (int sc = SDL_SCANCODE_LSHIFT, k = 0; k < 2; k++, sc = SDL_SCANCODE_RSHIFT) {
+        memset(ks, 0, sizeof ks); ks[sc] = 1; trig = 0;
+        REQUIRE(psp_window_keymap_bits(ks, 0, &sd, &trig) == 0 && trig == PSP_STICK_SPIN && sd == 0);
+    }
+    REQUIRE(psp_window_set_key("trigger_left", "Left Shift") == 0);
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_LSHIFT] = 1; trig = 0;
+    psp_window_keymap_bits(ks, 0, &sd, &trig); REQUIRE(trig == PSP_TRIG_LEFT);
+    memset(ks, 0, sizeof ks); trig = 0;
+    psp_window_keymap_bits(ks, 0, &sd, &trig); REQUIRE(trig == 0);
+    REQUIRE(psp_window_set_key("stick_spin", "none") == 0 && psp_window_set_key("trigger_left", "none") == 0);
+    REQUIRE(psp_window_set_key("cross", "x") == 0);
     /* Alt+Enter is not START */
     memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_RETURN] = 1;
     REQUIRE(psp_window_keymap_bits(ks, 0, &sd, &trig) == 0x0008);

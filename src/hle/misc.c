@@ -160,7 +160,8 @@ static void ctrl_sample(uint32_t buttons) {
 }
 
 static uint32_t g_triggers;
-static int g_stick_moved;
+static int g_stick_moved, g_stick_spin;
+int psp_ctrl_stick_spinning(void) { return g_stick_spin; }
 static int (*g_trigger_hook)(void);
 
 void psp_ctrl_set_ex(uint32_t buttons, uint8_t ax, uint8_t ay, uint32_t triggers, int stick_moved) {
@@ -391,10 +392,11 @@ static void hle_ReadBufferPositive(void) {
     }
     /* Test routes: script masks above the PSP's 16 bits stand for what the pad and the
      * keyboard deliver outside the sceCtrl word: 0x10000 left trigger, 0x20000 right trigger,
-     * 0x40000 stick left (the E key), 0x80000 stick right (the R key). */
+     * 0x40000 stick left (the E key), 0x80000 stick right (the R key), 0x100000 the stick turning. */
     if (btns & 0xFFFF0000u) {
         if (btns & 0x10000u) tr |= PSP_TRIG_LEFT;
         if (btns & 0x20000u) tr |= PSP_TRIG_RIGHT;
+        if (btns & 0x100000u) tr |= PSP_STICK_SPIN;
         if (!g_stick_moved) {
             if ((btns & 0x40000u) && !(btns & 0x80000u)) ax = 0;
             else if ((btns & 0x80000u) && !(btns & 0x40000u)) ax = 255;
@@ -424,6 +426,12 @@ static void hle_ReadBufferPositive(void) {
                 if (tr & PSP_TRIG_RIGHT) btns |= 0x0200u;
             }
         }
+    }
+    g_stick_spin = (tr & PSP_STICK_SPIN) != 0;
+    if (g_stick_spin) {   /* counted per read, not per vblank: a game that reads every other frame still sees all four */
+        static const uint8_t X[4] = { 255, 128, 0, 128 }, Y[4] = { 128, 255, 128, 0 };
+        static uint32_t turn;
+        ax = X[turn & 3u]; ay = Y[turn & 3u]; turn++;
     }
     if (getenv("EMOTIONALSENSE_TEST_NAME")) {
         uint64_t vb = psp_display_vblanks();

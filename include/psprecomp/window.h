@@ -129,14 +129,16 @@ void psp_window_direct_state(int state);
 int psp_window_pad_kind(void);
 
 /* Keyboard map (SDL window only; the others refuse). Actions: up down left right cross circle
- * square triangle l r start select stick_left stick_right trigger_left trigger_right. One key
+ * square triangle l r start select stick_left stick_right trigger_left trigger_right stick_spin
+ * (the stick turning while the key is held; on either Shift, both count unless the other has an action). One key
  * per action, named as SDL names it for the player's layout ("z", "Return", "Left"); "none"
- * (triggers only) = unbound. A key another action holds swaps with it. Escape, F9, F11 and F12
- * are reserved. Default: arrows, Z X A S, Q W, Return, Backspace, E/R stick, no triggers. */
+ * (triggers and stick_spin only) = unbound. A key another action holds swaps with it. Escape, F9, F11 and F12
+ * are reserved. Default: arrows, Z X A S, Q W, Return, Backspace, E/R stick, no triggers, no spin. */
 int psp_window_set_key(const char *action, const char *key);   /* 0, -1 unknown, -2 reserved */
 void psp_window_keymap_reset(void);
+int psp_window_set_default_key(const char *action, const char *key);   /* another default for this game, after the window; reset to apply */
 int psp_window_key_name(const char *action, char *buf, size_t n);
-const char *psp_window_action_name(int i);                       /* 0..15, NULL after */
+const char *psp_window_action_name(int i);                       /* 0..16, NULL after */
 int psp_window_set_keymap(const char *spec);   /* "cross=z,circle=x" over the default; returns the refused pairs */
 int psp_window_get_keymap(char *buf, size_t n);   /* only what differs from the default; -1 if buf is small */
 void psp_window_capture(int on);               /* on: the next key goes to psp_window_capture_key, not the game */

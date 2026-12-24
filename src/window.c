@@ -959,6 +959,7 @@ static void hfps_resolve_auto(void) {
     if (on) snprintf(g_hfps_why, sizeof g_hfps_why, "on (auto: fixed refresh screen at %d Hz%s)", hz, hz <= 62 ? ", paced as 75 Hz" : "");
     if (!on) { snprintf(g_hfps_why, sizeof g_hfps_why, "off (auto: %s, mode %d Hz)", why, hz); psp_render_high_fps_effects = 0; }
     psp_render_high_fps = on ? (menus ? 2 : 1) : 0;
+    psp_render_high_fps_auto = on;
 }
 
 static int present_direct(void) {

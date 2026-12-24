@@ -13,9 +13,9 @@
  * The queue is one, so everything that touches it (the guest thread's batches, the publish, the
  * presenter's submit and present) takes g_q_lock; order on the queue is submission order, which is
  * what keeps the single front image consistent: a blit submitted after a publish sees that frame,
- * and the next publish runs after the blit. The presenter never blocks the guest thread: acquire,
- * the present call and the vsync wait are on the presenter's side of the lock, which is only held
- * for the submit.
+ * and the next publish runs after the blit. The lock is held for the presenter's submit and its
+ * present call, not for the acquire. One queue also means that a present waiting for its refresh can
+ * hold back every later submit, the guest's publish included: see dp_ahead_max.
  *
  * The overlay (exit dialog, speed label) is drawn by the host into a CPU buffer, as before. Done
  * twice, over black and over white, the two results give its premultiplied colour and alpha, which
@@ -108,6 +108,7 @@ static int              g_pw_ok;              /* VK_KHR_present_wait is on (EMOT
 static uint64_t         g_pw_sent;            /* the last present id given */
 static int              g_pw_started;
 static pthread_mutex_t  g_pw_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   g_pw_cv = PTHREAD_COND_INITIALIZER;     /* g_pw_sent or g_pw_k moved */
 static pthread_mutex_t  g_pw_wait_m = PTHREAD_MUTEX_INITIALIZER;
 static int              g_pw_retiring;        /* 1 while dp_free_swapchain tears down g_dp_sc */
 static uint64_t         g_dp_sc_gen;          /* bumped on each swapchain teardown */
@@ -120,6 +121,47 @@ static int              g_pw_avail;           /* the device offers both extensio
 static int modes_has(const int32_t *m, uint32_t n, int v) { for (uint32_t i = 0; i < n; i++) if (m[i] == v) return 1; return 0; }
 
 static uint64_t dp_us(void);
+
+/* Waits for g_pw_cv, with g_pw_m held, for at most `us`. */
+static void dp_pw_sleep(unsigned us) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)us * 1000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&g_pw_cv, &g_pw_m, &ts);
+}
+
+/* With high fps on a FIFO swapchain, how many presents may still be waiting for the screen when the next one is made (-1: no limit).
+ * On Windows (NVIDIA) the queue stands still behind a present waiting for its refresh, the guest's publish too: with one more
+ * queued the publish took 2 refreshes and the game ran at half the screen's rate (37.7 fps at 75 Hz; 59.6 with none).
+ * Needs present_wait. EMOTIONALSENSE_PRESENT_AHEAD=<n> | off overrides it. */
+static int dp_ahead_max(void) {
+    static int n = -2;
+    if (n == -2) {
+#ifdef _WIN32
+        n = 0;
+#else
+        n = -1;
+#endif
+        const char *e = getenv("EMOTIONALSENSE_PRESENT_AHEAD");
+        if (e && *e) n = *e >= '0' && *e <= '9' ? atoi(e) : -1;
+    }
+    return n;
+}
+#define DP_AHEAD_WAIT_US 50000u     /* a hidden window shows nothing: go on */
+
+static void dp_wait_shown(void) {
+    const int n = dp_ahead_max();
+    if (n < 0 || !g_pw_ok || !g_dp_fifo || !__atomic_load_n(&g_xj_wanted, __ATOMIC_RELAXED)) return;
+    const uint64_t t0 = dp_us();
+    pthread_mutex_lock(&g_pw_m);
+    for (;;) {
+        const uint64_t past = dp_us() - t0;
+        if (!g_pw_s || g_pw_sent <= g_pw_k + (uint64_t)n || past >= DP_AHEAD_WAIT_US) break;      /* g_pw_s 0: a new swapchain, nothing shown yet */
+        dp_pw_sleep((unsigned)(DP_AHEAD_WAIT_US - past));
+    }
+    pthread_mutex_unlock(&g_pw_m);
+}
 
 /* Diagnostic: EMOTIONALSENSE_PHASE_LOG=<file>. "P <id> <acquire us> <journal vblank> <phase> <journal publish us> <why raw, or -> <guest vblank shown>" per present (phase -1 for a
  * raw frame), "S <id> <us>" when present_wait says the screen showed it (needs EMOTIONALSENSE_PRESENT_WAIT=1). scripts/measure_phase.py. */
@@ -162,7 +204,11 @@ static void *dp_pw_thread(void *arg) {
         if (!sc || __atomic_load_n(&g_pw_retiring, __ATOMIC_ACQUIRE) ||
             id > __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&g_pw_wait_m);
-            struct timespec ts = { 0, 200000 }; nanosleep(&ts, NULL); continue;
+            pthread_mutex_lock(&g_pw_m);
+            if (id > __atomic_load_n(&g_pw_sent, __ATOMIC_ACQUIRE)) dp_pw_sleep(10000);
+            else dp_pw_sleep(200);
+            pthread_mutex_unlock(&g_pw_m);
+            continue;
         }
         const int r = wait(g_dev, sc, id, 20000000ull);
         pthread_mutex_unlock(&g_pw_wait_m);
@@ -172,6 +218,7 @@ static void *dp_pw_thread(void *arg) {
             if (g_pw_k == id - 1 && g_pw_s) { const double gap = (double)(t - g_pw_s), nom = 1e6 / (g_xj_hz > 0 ? g_xj_hz : 60);
                 if (gap > nom * 0.7 && gap < nom * 1.3) g_pw_period = g_pw_period > 0 ? g_pw_period + (gap - g_pw_period) / 32.0 : gap; }
             g_pw_k = id; g_pw_s = t;
+            pthread_cond_broadcast(&g_pw_cv);
             pthread_mutex_unlock(&g_pw_m);
             if (g_phl) fprintf(g_phl, "S %llu %llu\n", (unsigned long long)id, (unsigned long long)t);
             if (last) psp_perf_shown_gap(t - last);
@@ -720,8 +767,8 @@ static int dp_swapchain(void) {
     psp_perf_note("present: direct, swapchain %ux%u %s, %u images, %s%s\n", ext.width, ext.height,
                   g_dp_fmt == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8" : "R8G8B8A8", g_dp_nimg, dp_mode_name(mode),
                   sc.preTransform != caps.currentTransform ? " (compositor rotates)" : "");
-    psp_report("vulkan: direct present: swapchain %ux%u, %u images, %s\n", ext.width, ext.height, g_dp_nimg,
-               dp_mode_name(mode));
+    psp_report("vulkan: direct present: swapchain %ux%u, %u images, %s, presents ahead %d\n", ext.width, ext.height, g_dp_nimg,
+               dp_mode_name(mode), g_pw_ok ? dp_ahead_max() : -1);
     return 0;
 }
 
@@ -1154,7 +1201,8 @@ static int dp_present_locked(int refit, float phi) {
 
     uint64_t w0 = dp_us();
     vkWaitForFences(g_dev, 1, &g_dp_fence[f], VK_TRUE, UINT64_MAX);
-    waited += dp_us() - w0;
+    uint64_t w_fence = dp_us() - w0, w_acq = 0, w_img = 0;     /* the parts of `waited`, for the perf-dp line */
+    waited += w_fence;
     if (g_dp_ts[f] && g_dp_ts_used[f]) {
         uint64_t t[4];
         if (vkGetQueryPoolResults(g_dev, g_dp_ts[f], 0, 4, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -1181,6 +1229,7 @@ static int dp_present_locked(int refit, float phi) {
         /* The staging memory is about to change: the frame still in flight may be copying from it. */
         w0 = dp_us();
         vkWaitForFences(g_dev, DP_FRAMES, g_dp_fence, VK_TRUE, UINT64_MAX);
+        w_fence += dp_us() - w0;
         waited += dp_us() - w0;
         if (g_ov_upl_n > 0) {
             for (int i = 0; i < g_ov_upl_n; i++)
@@ -1199,9 +1248,14 @@ static int dp_present_locked(int refit, float phi) {
         struct timespec ts = { (time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L };
         nanosleep(&ts, NULL);
     }
+    w0 = dp_us();
+    dp_wait_shown();
+    w_img += dp_us() - w0;
+    waited += dp_us() - w0;
     for (int tries = 0; tries < 2; tries++) {
         w0 = dp_us();
         r = vkAcquireNextImageKHR(g_dev, g_dp_sc, 1000000000ull, g_dp_acq[f], VK_NULL_HANDLE, &idx);
+        w_acq += dp_us() - w0;
         waited += dp_us() - w0;
         if (r == VK_ERROR_OUT_OF_DATE_KHR && tries == 0) {
             if (dp_swapchain() != 0) return -1;
@@ -1485,9 +1539,14 @@ static int dp_present_locked(int refit, float phi) {
     w0 = dp_us();
     r = vkQueuePresentKHR(g_queue, &pi);
     t_present_done = dp_us();
-    if (g_pw_ok && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) __atomic_store_n(&g_pw_sent, pw_id, __ATOMIC_RELEASE);
     waited += t_present_done - w0;
     pthread_mutex_unlock(&g_q_lock);
+    if (g_pw_ok && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
+        pthread_mutex_lock(&g_pw_m);
+        __atomic_store_n(&g_pw_sent, pw_id, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&g_pw_cv);
+        pthread_mutex_unlock(&g_pw_m);
+    }
     g_dp_frame++;
     if (g_phl && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
         fprintf(g_phl, "P %llu %llu %llu %.4f %llu %s %llu\n", (unsigned long long)(g_pw_ok ? pw_id : g_dp_frame), (unsigned long long)g_phl_acq,
@@ -1543,6 +1602,10 @@ static int dp_present_locked(int refit, float phi) {
         psp_perf_add(PSP_PERF_PRESENT_US, dp_us() - t0);
         if (did_extra) psp_perf_add(PSP_PERF_HFPS_US, dp_us() - t0);
         psp_perf_add(PSP_PERF_PRESENT_WAIT_US, waited);
+        psp_perf_add(PSP_PERF_DP_FENCE_US, w_fence);
+        psp_perf_add(PSP_PERF_DP_ACQUIRE_US, w_acq);
+        psp_perf_add(PSP_PERF_DP_IMAGE_US, w_img);
+        psp_perf_add(PSP_PERF_DP_CALL_US, waited - w_fence - w_acq - w_img);
     }
     return 0;
 }

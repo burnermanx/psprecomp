@@ -168,6 +168,8 @@ extern int psp_render_aa;
  * say so in the log). The host tells the renderer whether the notes scroll, and how fast, with a callback
  * it answers at each publish (guest thread, GE lock held): 1 = the lane moves. */
 extern int psp_render_high_fps;
+/* 1 = the window resolved --high-fps auto to on (not asked for by name): the renderer may still turn it off. */
+extern int psp_render_high_fps_auto;
 /* High fps effects (round 42c): 1 = the HUD's position, size and transparency animations (judgment, combo) are drawn between the guest frame
  * before and the one shown, which delays those draws by one frame; the lane stays extrapolated. 0 = off. Only with psp_render_high_fps. */
 extern int psp_render_high_fps_effects;

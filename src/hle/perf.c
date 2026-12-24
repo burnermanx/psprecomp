@@ -155,10 +155,17 @@ static void report(int n, uint64_t dt_us) {
              D(PSP_PERF_HFPS_FX_UNITS), D(PSP_PERF_HFPS_FX_FRAMES),
              (double)(ab - ab_snap) / sec, (unsigned long long)au, (unsigned long long)(au - au_snap),
              D(PSP_PERF_CB), gap / 1000.0, lmin * 1000.0 / 44100.0, lmax * 1000.0 / 44100.0);
+    emit_line(line);
+    if (D(PSP_PERF_PRESENTS) > 0) {      /* where the presenter's wait_ms goes, per present; the guest's wait for the queue's lock */
+        #define PD(i) (D(i) / D(PSP_PERF_PRESENTS) / 1000.0)
+        snprintf(line, sizeof line, "perf-dp[%d]: fence_ms=%.2f acquire_ms=%.2f image_ms=%.2f present_call_ms=%.2f qlock_wait_ms/s=%.1f\n", n,
+                 PD(PSP_PERF_DP_FENCE_US), PD(PSP_PERF_DP_ACQUIRE_US), PD(PSP_PERF_DP_IMAGE_US), PD(PSP_PERF_DP_CALL_US), D(PSP_PERF_QLOCK_US) / 1000.0);
+        #undef PD
+        emit_line(line);
+    }
     #undef D
     #undef GA
     #undef GM
-    emit_line(line);
     {   /* the present-interval histogram of the second: "ms:count ..." (bucket = floor of the gap in ms) */
         char h[600]; size_t o = (size_t)snprintf(h, sizeof h, "perf-gaps[%d]:", n);
         for (int i = 0; i < 48 && o + 16 < sizeof h; i++) {

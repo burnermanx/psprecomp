@@ -375,8 +375,11 @@ static uint64_t ts_ns(uint64_t a, uint64_t b) {
     const uint64_t mask = g_ts_bits >= 64 ? ~0ull : ((1ull << g_ts_bits) - 1u);
     return (uint64_t)((double)((b - a) & mask) * g_ts_period);
 }
+static uint64_t dp_us(void);
 static VkResult qsubmit(const VkSubmitInfo *si, VkFence f) {
+    const uint64_t w0 = psp_perf_on ? dp_us() : 0;
     pthread_mutex_lock(&g_q_lock);
+    if (w0) psp_perf_add(PSP_PERF_QLOCK_US, dp_us() - w0);
     VkResult r = vkQueueSubmit(g_queue, 1, si, f);
     pthread_mutex_unlock(&g_q_lock);
     return r;
@@ -3365,6 +3368,10 @@ VkPhysicalDeviceProperties chosen_props;
     }
 
     g_fbs[0].stg.valid = g_fbs[1].stg.valid = g_stg_z.valid = 0;
+    if (psp_render_high_fps > 0 && psp_render_high_fps_auto && dp_ahead_max() >= 0 && !g_pw_ok) {
+        psp_render_high_fps = psp_render_high_fps_effects = 0;
+        psp_report("vulkan: high fps off (auto: the driver has no present_wait, and without it the extra frames can halve the game's speed here)\n");
+    }
     if (psp_render_high_fps) {
         if (!g_direct_ok || !RESIDENT)
             psp_report("vulkan: high fps needs the direct present (a Vulkan window, no EMOTIONALSENSE_VK_PRESENT=copy); it stays off\n");

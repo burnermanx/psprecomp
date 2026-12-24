@@ -56,6 +56,11 @@ enum {
     PSP_PERF_OVERLAY_US,    /* time dp_overlay took (the overlay drawn, or its layer reused), microseconds */
     PSP_PERF_OVERLAY_CALLS, /* ... calls */
     PSP_PERF_OVERLAY_REUSE, /* ... of which reused the last layer (the overlay's generation had not changed) */
+    PSP_PERF_DP_FENCE_US,   /* the parts of PRESENT_WAIT_US: the presenter's own earlier submits ... */
+    PSP_PERF_DP_ACQUIRE_US, /* ... the acquire call ... */
+    PSP_PERF_DP_IMAGE_US,   /* ... the screen showing the presents before (EMOTIONALSENSE_PRESENT_AHEAD) ... */
+    PSP_PERF_DP_CALL_US,    /* ... the present call, made with the queue's lock held */
+    PSP_PERF_QLOCK_US,      /* time submits outside the presenter's frame (the guest's, mostly) waited for the queue's lock */
     PSP_PERF_N
 };
 /* GPU time per stage (Vulkan timestamp queries, read once the fence has signalled): `ns` is one

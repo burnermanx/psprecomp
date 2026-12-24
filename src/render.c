@@ -546,6 +546,7 @@ int psp_render_tex_filter = -1;
 int psp_present_filter = 1;
 int psp_render_aa = 1;
 int psp_render_high_fps = 0;
+int psp_render_high_fps_auto = 0;
 int psp_render_high_fps_effects = 0;
 int psp_render_high_fps_60 = 0;
 int psp_render_vrr = 2;

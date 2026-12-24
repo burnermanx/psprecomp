@@ -4024,7 +4024,7 @@ static void xj_record(const vk_draw_cmd *c) {
         hfps_unit *u = &j->u[j->nu++];
         memset(u, 0, sizeof *u);
         u->x0 = x0; u->y0 = y0; u->x1 = x1; u->y1 = y1;
-        u->first = j->nv + o; u->count = cnt;
+        u->first = j->nv + o; u->count = cnt; u->vaddr = psp_ge_vaddr;
         u->key = hfps_key(state, cnt, x1 - x0, y1 - y0, dst[o].u, dst[o].v);
         u->skey = hfps_key(state, cnt, 0.f, 0.f, 0.f, 0.f);
         u->ekey = hfps_key(state, cnt, u1 - u0, v1 - v0, u0, v0);

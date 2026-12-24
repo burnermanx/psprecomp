@@ -649,6 +649,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
     if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
 
     static psp_vertex v[65536];
+    psp_ge_vaddr = g_ge.vaddr;
     uint32_t n = 0;
     for (; n < count; n++) {
         uint32_t idx = n;

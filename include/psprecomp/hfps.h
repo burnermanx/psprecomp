@@ -33,6 +33,7 @@ typedef struct {
     uint8_t  eff;               /* an effect: position, size or colour changed since the frame before, drawn between the two */
     uint8_t  grow;              /* round 42e3: a long note's body cut by the lane's edge: 1 = its top edge (y0) moves and the bottom stays, 2 = the bottom edge (y1) moves and the top stays; only the moving edge's vertices are shifted (sy per vblank); 3 (round 0.3.1) = both edges move but the bottom one stops at `capy` (a body about to reach the lane's bottom clamp) */
     float    capy;              /* grow 3: the lane's bottom clamp, pixels */
+    uint32_t vaddr;             /* guest address of the first vertex of its draw */
 } hfps_unit;
 
 typedef struct {

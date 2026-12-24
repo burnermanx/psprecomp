@@ -19,6 +19,8 @@
 #include <math.h>
 #include <string.h>
 
+uint32_t psp_ge_vaddr;
+
 /* ---- shared target state ------------------------------------------------- */
 
 static uint32_t g_fb_addr, g_fb_stride;

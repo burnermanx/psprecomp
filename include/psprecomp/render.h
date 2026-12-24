@@ -314,6 +314,7 @@ uint32_t psp_color_expand(uint32_t px, int fmt);
 
 /* The texel at integer coordinates (x, y), wrapped or clamped, as 0xAABBGGRR.
  * Anything undecodable returns opaque magenta and is counted. */
+extern uint32_t psp_ge_vaddr;   /* guest address of the vertices of the draw being made */
 uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y);
 uint64_t psp_render_unsupported_texels(void);
 /* Copies a cw x ch rectangle of texels inside the guest's copy of the texture (indices for an indexed one); 0 when the

@@ -89,8 +89,9 @@ int main(void) {
     memset(ks, 0, sizeof ks);
     psp_window_set_keymap("cross=Return,l=Up");
     ks[SDL_SCANCODE_RETURN] = 1; REQUIRE(psp_window_menu_bits(ks, 0, 0x2000) == 0x2000);
+    REQUIRE(psp_window_menu_bits(ks, 0, 0x2008) == 0x2008);             /* Enter as START too */
     REQUIRE(psp_window_menu_bits(ks, 1, 0x2000) == 0);                 /* Alt+Enter is the full screen */
-    ks[SDL_SCANCODE_RETURN] = 0; ks[SDL_SCANCODE_ESCAPE] = 1; REQUIRE(psp_window_menu_bits(ks, 0, 0x2000) == 0x4000);
+    ks[SDL_SCANCODE_RETURN] = 0; ks[SDL_SCANCODE_ESCAPE] = 1; REQUIRE(psp_window_menu_bits(ks, 0, 0x2008) == 0x4000);
     ks[SDL_SCANCODE_ESCAPE] = 0; ks[SDL_SCANCODE_UP] = 1; ks[SDL_SCANCODE_LSHIFT] = 1; ks[SDL_SCANCODE_RSHIFT] = 1;
     REQUIRE(psp_window_menu_bits(ks, 0, 0x2000) == (0x0010 | 0x0100 | 0x0200));
     memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_TAB] = ks[SDL_SCANCODE_BACKSPACE] = ks[SDL_SCANCODE_RCTRL] = 1;

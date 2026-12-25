@@ -605,7 +605,7 @@ uint32_t psp_window_menu_bits(const uint8_t *ks, int alt, uint32_t confirm) {
     if (ks[SDL_SCANCODE_LEFT]) b |= B_LEFT;
     if (ks[SDL_SCANCODE_RIGHT]) b |= B_RIGHT;
     if (!alt && (ks[SDL_SCANCODE_RETURN] || ks[SDL_SCANCODE_KP_ENTER])) b |= confirm;
-    if (ks[SDL_SCANCODE_ESCAPE]) b |= confirm ^ (B_CROSS | B_CIRCLE);
+    if (ks[SDL_SCANCODE_ESCAPE]) b |= (confirm & (B_CROSS | B_CIRCLE)) ^ (B_CROSS | B_CIRCLE);
     if (ks[SDL_SCANCODE_LSHIFT]) b |= B_L;
     if (ks[SDL_SCANCODE_RSHIFT]) b |= B_R;
     if (ks[SDL_SCANCODE_TAB]) b |= B_TRIANGLE;

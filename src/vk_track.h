@@ -59,6 +59,7 @@ static int vt_made(int r, int t, const void *out) { if (r == VK_SUCCESS) vt_add(
 #define vkCreateCommandPool(d, ci, a, o)         VT_CREATE(vkCreateCommandPool, VT_CP, d, ci, a, o)
 /* one pipeline per call everywhere in the renderer */
 #define vkCreateGraphicsPipelines(d, c, n, ci, a, o) vt_made(vkCreateGraphicsPipelines(d, c, n, ci, a, o), VT_PIPE, (o))
+#define vkCreateComputePipelines(d, c, n, ci, a, o)  vt_made(vkCreateComputePipelines(d, c, n, ci, a, o), VT_PIPE, (o))
 #define vkDestroyBuffer(d, h, a)              VT_DESTROY(vkDestroyBuffer, VT_BUF, d, h, a)
 #define vkDestroyImage(d, h, a)               VT_DESTROY(vkDestroyImage, VT_IMG, d, h, a)
 #define vkDestroyImageView(d, h, a)           VT_DESTROY(vkDestroyImageView, VT_VIEW, d, h, a)

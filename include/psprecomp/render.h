@@ -149,6 +149,11 @@ extern int psp_render_subpixel;
  * EMOTIONALSENSE_BGA_SMOOTH=0|blend in the game. */
 extern int psp_render_bga_smooth;
 
+/* The background video upscaled with FSR 1.0 (EASU + sharpening) instead of stretched: Vulkan only, internal scale 2 and up
+ * (1x stays identical to the software renderer). The game reports the VRAM address its video conversion writes. */
+extern int psp_render_video_fsr;
+void psp_render_video_frame(uint32_t addr);
+
 /* --tex-filter: -1 keeps the game's TEXFILTER bit, 0 forces nearest, 1 forces
  * bilinear. For comparing the two, and for looking for seams at 2x and up. */
 extern int psp_render_tex_filter;

@@ -1147,6 +1147,24 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice, VkPipelineCac
 VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice);
 VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags);
 VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*);
+/* compute (the video upscale) */
+#define VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO ((VkStructureType)29)
+#define VK_SHADER_STAGE_COMPUTE_BIT          ((VkShaderStageFlagBits)0x00000020)
+#define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT   0x00000020U
+#define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER    ((VkDescriptorType)7)
+#define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 0x00000800U
+#define VK_ACCESS_SHADER_WRITE_BIT           0x00000040U
+typedef struct VkComputePipelineCreateInfo {
+    VkStructureType                 sType;
+    const void*                     pNext;
+    VkFlags                         flags;
+    VkPipelineShaderStageCreateInfo stage;
+    VkPipelineLayout                layout;
+    VkPipeline                      basePipelineHandle;
+    int32_t                         basePipelineIndex;
+} VkComputePipelineCreateInfo;
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
+VKAPI_ATTR void     VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 VKAPI_ATTR void     VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
 VKAPI_ATTR void     VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*);
 VKAPI_ATTR void     VKAPI_CALL vkCmdResetQueryPool(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);

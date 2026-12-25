@@ -544,6 +544,9 @@ int psp_render_scale = 1;
 int psp_render_native_w, psp_render_native_h;
 int psp_render_subpixel = 1;
 int psp_render_bga_smooth = 0;
+int psp_render_video_fsr = 1;
+uint32_t psp_render_video_addr;          /* where the last video frame was written (masked) */
+void psp_render_video_frame(uint32_t addr) { psp_render_video_addr = addr & PSP_ADDR_MASK; }
 int psp_render_tex_filter = -1;
 int psp_present_filter = 1;
 int psp_render_aa = 1;

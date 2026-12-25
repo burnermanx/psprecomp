@@ -23,6 +23,7 @@
 
 #include "vk_shaders.h"
 #include "vk_mini.h"
+#include "vk_video_shaders.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2006,7 +2007,7 @@ static int bga_hold(const psp_draw_state *st, uint64_t data_hash) {
     int slot = g_bga.slot;
     vk_tex_entry *e = &g_tex_cache[slot];
     if (!e->used || e->tex_addr != (st->tex_addr & PSP_ADDR_MASK) || e->data_hash != data_hash ||
-        e->img_w != 512 || e->img_h != 512) { g_bga.valid = 0; return -1; }
+        e->tex_w != 512 || e->tex_h != 512) { g_bga.valid = 0; return -1; }
     uint64_t vb = psp_display_vblanks();
     if (vb != g_bga.vb && g_bga.phase < 2) {
         double t0 = bga_now_ms();
@@ -2053,6 +2054,111 @@ static void bga_arrive(uint32_t *dst, int slot, uint64_t data_hash) {
         psp_log("bga: arrivals=%llu blends=%llu cost=%.3f ms per arrival (%.3f ms/s at 30 arrivals/s)\n",
                 (unsigned long long)g_bga.n_arrive, (unsigned long long)g_bga.n_blend,
                 g_bga.ms / (double)g_bga.n_arrive, 30.0 * g_bga.ms / (double)g_bga.n_arrive);
+}
+
+/* ---- Video upscale (psp_render_video_fsr) ---------------------------------- */
+/* The video picture (480x272 in a 512x512 VRAM texture) goes through two compute passes over buffers, EASU then RCAS
+ * (shaders/video_fsr.comp), and into an image `k` times as large that is drawn like a pack texture (uv_scale). It runs once
+ * per new video frame, not per presented frame. */
+extern uint32_t psp_render_video_addr;
+#define VFSR_TAG 0x56465352              /* vk_tex_entry.img_src of such an image */
+#define VFSR_MAX (4 * 480 + 2)           /* two spare texels for the bilinear sample at the picture's edge */
+static struct {
+    int                   state;         /* 0 not tried, 1 ready, -1 unavailable */
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      layout;
+    VkPipeline            pipe;
+    VkDescriptorPool      pool;
+    VkDescriptorSet       set[2];        /* staging -> a (EASU), a -> b (RCAS) */
+    VkBuffer              buf[2];
+    VkDeviceMemory        mem[2];
+} g_vfsr;
+
+typedef struct { int32_t src_off, src_stride, src_w, src_h, out_w, out_h, scale, pass; } vfsr_push;
+
+static int vfsr_init(void) {
+    if (g_vfsr.state) return g_vfsr.state > 0;
+    g_vfsr.state = -1;
+    for (int i = 0; i < 2; i++) {
+        const VkDeviceSize n = (VkDeviceSize)VFSR_MAX * (4 * 272 + 2) * 4u;
+        if (create_buffer(i ? "video1" : "video0", n, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &g_vfsr.buf[i], &g_vfsr.mem[i], NULL, NULL, NULL) != 0)
+            return 0;
+    }
+    const VkDescriptorSetLayoutBinding b[2] = {
+        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    };
+    const VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b };
+    if (vkCreateDescriptorSetLayout(g_dev, &dslci, NULL, &g_vfsr.dsl) != VK_SUCCESS) return 0;
+    const VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = sizeof(vfsr_push) };
+    const VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+        .pSetLayouts = &g_vfsr.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    if (vkCreatePipelineLayout(g_dev, &plci, NULL, &g_vfsr.layout) != VK_SUCCESS) return 0;
+    VkShaderModule mod;
+    const VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(g_vk_video_fsr_spv), .pCode = g_vk_video_fsr_spv };
+    if (vkCreateShaderModule(g_dev, &smci, NULL, &mod) != VK_SUCCESS) return 0;
+    const VkComputePipelineCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                   .module = mod, .pName = "main" },
+        .layout = g_vfsr.layout };
+    const VkResult pr = vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpci, NULL, &g_vfsr.pipe);
+    vkDestroyShaderModule(g_dev, mod, NULL);
+    if (pr != VK_SUCCESS) return 0;
+    const VkDescriptorPoolSize dps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4 };
+    const VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &dps };
+    if (vkCreateDescriptorPool(g_dev, &dpci, NULL, &g_vfsr.pool) != VK_SUCCESS) return 0;
+    const VkBuffer chain[3] = { g_tex_staging_buf, g_vfsr.buf[0], g_vfsr.buf[1] };
+    for (int i = 0; i < 2; i++) {
+        const VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = g_vfsr.pool, .descriptorSetCount = 1, .pSetLayouts = &g_vfsr.dsl };
+        if (vkAllocateDescriptorSets(g_dev, &dsai, &g_vfsr.set[i]) != VK_SUCCESS) return 0;
+        for (int k = 0; k < 2; k++) {
+            const VkDescriptorBufferInfo bi = { .buffer = chain[i + k], .range = VK_WHOLE_SIZE };
+            const VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_vfsr.set[i],
+                .dstBinding = (uint32_t)k, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi };
+            vkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
+        }
+    }
+    g_vfsr.state = 1;
+    psp_report("vulkan: video upscale on (FSR 1.0 + sharpening)\n");
+    return 1;
+}
+
+static int vfsr_scale(void) { return g_scale >= 3 ? 4 : 2; }     /* a power of two: the draw wraps with a mask */
+
+static int vfsr_candidate(const psp_draw_state *st) {
+    return psp_render_video_fsr && g_scale > 1 && st->tex_enable && st->tex_fmt == PSP_TPSM_8888 && !st->tex_swizzle &&
+           st->tex_w == 512 && st->tex_h == 512 && st->tex_bw == 512 && psp_render_video_addr &&
+           (st->tex_addr & PSP_ADDR_MASK) == psp_render_video_addr && vfsr_init();
+}
+
+/* Records the two passes over the 512x512 picture at byte `off` of the staging buffer, and the copy into `image`
+ * (already in TRANSFER_DST_OPTIMAL). */
+static void vfsr_record(VkCommandBuffer cmd, VkDeviceSize off, VkImage image, int k) {
+    const int ow = 480 * k + 2, oh = 272 * k + 2;
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    /* the buffers are shared by every frame: wait for the one before */
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vfsr.pipe);
+    for (int pass = 0; pass < 2; pass++) {
+        const vfsr_push pc = pass == 0
+            ? (vfsr_push){ (int32_t)(off / 4u), 512, 480, 272, ow, oh, k, 0 }
+            : (vfsr_push){ 0, ow, ow, oh, ow, oh, k, 1 };
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vfsr.layout, 0, 1, &g_vfsr.set[pass], 0, NULL);
+        vkCmdPushConstants(cmd, g_vfsr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(cmd, (uint32_t)(ow + 7) / 8u, (uint32_t)(oh + 7) / 8u, 1);
+        mb.dstAccessMask = pass == 0 ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             pass == 0 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    const VkBufferImageCopy bic = { .bufferRowLength = (uint32_t)ow,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)ow, (uint32_t)oh, 1 } };
+    vkCmdCopyBufferToImage(cmd, g_vfsr.buf[1], image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
 }
 
 /* ---- Real-time texture upscale (round 41, U3) ---------------------------------------------------------
@@ -2330,7 +2436,14 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     int up_h = pack ? pack->h : st->tex_h;
     int uv_scale = pack ? up_w / st->tex_w : 1;
     const int pfmt = pack ? pack->fmt : PSP_TEXFMT_RGBA;
-    const int psrc = pack ? pack->tag : 0;
+    int psrc = pack ? pack->tag : 0;
+    const int video = !pack && !glyph_swap && vfsr_candidate(st);
+    if (video) {
+        uv_scale = vfsr_scale();
+        up_w = st->tex_w * uv_scale;
+        up_h = st->tex_h * uv_scale;
+        psrc = VFSR_TAG;
+    }
 
     /* A repainted texture keeps level 0 only: the rules paint the base level, a lower one would still show the original symbol */
     const int plev = pack && pack->levels > 1 && !glyph_swap ? pack->levels : 1;
@@ -2357,7 +2470,9 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
         }
     }
 
-    uint32_t bytes_needed = pack && plev == pack->levels ? (uint32_t)pack->bytes : (uint32_t)up_w * (uint32_t)up_h * 4u;   /* level 0 of an RGBA file when the levels are dropped */
+    uint32_t bytes_needed = pack && plev == pack->levels ? (uint32_t)pack->bytes
+                          : video ? (uint32_t)st->tex_w * (uint32_t)st->tex_h * 4u      /* the source: the GPU makes the large one */
+                          : (uint32_t)up_w * (uint32_t)up_h * 4u;   /* level 0 of an RGBA file when the levels are dropped */
     const uint32_t al = pfmt != PSP_TEXFMT_RGBA ? 15u : 3u;       /* a block copy starts on a multiple of the 16-byte block */
 
     /* Allocate the slot before sizing the staging area: alloc_tex_slot may flush the batch and move the cursor. */
@@ -3212,7 +3327,7 @@ VkPhysicalDeviceProperties chosen_props;
                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                       host_props, 0, &g_vbo_buf, &g_vbo_mem, (void **)&g_vbo_map, &g_vbo_coh, NULL) != 0 ||
         create_buffer("tex", (VkDeviceSize)g_nfl * g_tex_cap,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                       host_props, 0, &g_tex_staging_buf, &g_tex_staging_mem, (void **)&g_tex_map,
                       &g_tex_coh, NULL) != 0) {
         g_vk_failed = 1;
@@ -3412,6 +3527,7 @@ static void vk_shutdown(void) {
     vkDestroyInstance(g_inst, NULL);
     psp_log("vulkan: shut down (%zu objects were still alive)\n", left);
     g_dev = NULL; g_inst = NULL;
+    memset(&g_vfsr, 0, sizeof g_vfsr);     /* its objects went with the others */
     g_vk_inited = 0;
 }
 
@@ -3578,8 +3694,11 @@ static void vk_flush(void) {
                 };
                 boff += tex_img_bytes(lw, lh, te->img_fmt, 1);
             }
-            vkCmdCopyBufferToImage(cmd, g_tex_staging_buf, te->image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)nlev, bic);
+            if (te->img_src == VFSR_TAG)
+                vfsr_record(cmd, bic[0].bufferOffset, te->image, te->uv_scale);
+            else
+                vkCmdCopyBufferToImage(cmd, g_tex_staging_buf, te->image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)nlev, bic);
 
             imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             imb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;

@@ -941,6 +941,14 @@ static int dp_overlay(int *fresh) {
     return g_ov_try_on;
 }
 
+/* What the overlay drew over black and over white, one pixel, as premultiplied RGBA (see dp_overlay_decide). */
+static inline uint32_t dp_ov_unmix(uint32_t b, uint32_t w) {
+    const uint32_t dr = ((w & 255u) - (b & 255u)) & 255u, dg = (((w >> 8) & 255u) - ((b >> 8) & 255u)) & 255u,
+                   db = (((w >> 16) & 255u) - ((b >> 16) & 255u)) & 255u;
+    const uint32_t a = 255u - (dr + dg + db) / 3u;
+    return (b & 0x00FFFFFFu) | (a << 24);
+}
+
 static int dp_overlay_decide(int *fresh) {
     *fresh = 0;
     const size_t n = (size_t)VW * (size_t)VH;
@@ -953,25 +961,38 @@ static int dp_overlay_decide(int *fresh) {
     uint32_t *out;
     int rr[8][4], rn = 0;
     g_ov_upl_n = 0;
-    if (psp_window_overlay_needs_frame() && (rn = dp_overlay_rects(rr)) > 0) {
-        /* The overlay reads the frame in a few places: read only those, give them to it in a layer that is
-         * zero elsewhere, and keep what it makes inside them (opaque). */
+    if ((rn = dp_overlay_rects(rr)) > 0) {
+        /* The overlay reads or draws in a few places only: work on those, in a layer that is zero elsewhere. One that reads
+         * the frame gets it there and what it makes is kept (opaque); one that only draws is unmixed there, as below. The
+         * whole frame is milliseconds of CPU a present, which a label on the screen during a song cannot afford. */
+        const int reads = psp_window_overlay_needs_frame();
         if (!g_ov_zero_ok || g_ov_wrn != rn || memcmp(g_ov_wr, rr, sizeof(int) * 4u * (size_t)rn) != 0) {
             memset(g_ov_wht, 0, n * 4);
             g_ov_wrn = rn;
             memcpy(g_ov_wr, rr, sizeof(int) * 4u * (size_t)rn);
             g_ov_zero_ok = 1;
         }
-        if (dp_read_rects(rr, rn) != 0) return 0;
+        if (reads) {
+            if (dp_read_rects(rr, rn) != 0) return 0;
+        } else if (!psp_window_overlay_apply(g_ov_blk, VW, VH)) return 0;
+        for (int i = 0; i < rn; i++)
+            for (int y = rr[i][1]; y < rr[i][3]; y++) {
+                const size_t at = (size_t)y * VW + rr[i][0], len = (size_t)(rr[i][2] - rr[i][0]) * 4u;
+                if (reads) memcpy(g_ov_wht + at, g_rb_ptr + at, len);
+                else memset(g_ov_wht + at, 0xFF, len);
+            }
+        if (!psp_window_overlay_apply(g_ov_wht, VW, VH) && reads) return 0;
         for (int i = 0; i < rn; i++)
             for (int y = rr[i][1]; y < rr[i][3]; y++)
-                memcpy(g_ov_wht + (size_t)y * VW + rr[i][0], g_rb_ptr + (size_t)y * VW + rr[i][0], (size_t)(rr[i][2] - rr[i][0]) * 4u);
-        if (!psp_window_overlay_apply(g_ov_wht, VW, VH)) return 0;
-        for (int i = 0; i < rn; i++)
-            for (int y = rr[i][1]; y < rr[i][3]; y++)
-                for (int x = rr[i][0]; x < rr[i][2]; x++) g_ov_wht[(size_t)y * VW + x] |= 0xFF000000u;
+                for (int x = rr[i][0]; x < rr[i][2]; x++) {
+                    const size_t at = (size_t)y * VW + x;
+                    g_ov_wht[at] = reads ? g_ov_wht[at] | 0xFF000000u : dp_ov_unmix(g_ov_blk[at], g_ov_wht[at]);
+                }
+        if (!reads)     /* g_ov_blk is zero between uses; rectangles may overlap, so only after all are unmixed */
+            for (int i = 0; i < rn; i++)
+                for (int y = rr[i][1]; y < rr[i][3]; y++) memset(g_ov_blk + (size_t)y * VW + rr[i][0], 0, (size_t)(rr[i][2] - rr[i][0]) * 4u);
         g_ov_out = g_ov_wht;
-        psp_perf_count(PSP_PERF_OVERLAY_RB);
+        if (reads) psp_perf_count(PSP_PERF_OVERLAY_RB);
         /* The composite pass is scissored to this box: without it the box of an older layer cuts the patches off. */
         memcpy(g_ov_bbox, rr[0], sizeof g_ov_bbox);
         for (int i = 1; i < rn; i++) {
@@ -1008,13 +1029,7 @@ static int dp_overlay_decide(int *fresh) {
         if (!psp_window_overlay_apply(g_ov_blk, VW, VH)) return 0;
         memset(g_ov_wht, 0xFF, n * 4);
         psp_window_overlay_apply(g_ov_wht, VW, VH);
-        for (size_t i = 0; i < n; i++) {
-            const uint32_t b = g_ov_blk[i], w = g_ov_wht[i];
-            const uint32_t dr = ((w & 255u) - (b & 255u)) & 255u, dg = (((w >> 8) & 255u) - ((b >> 8) & 255u)) & 255u,
-                           db = (((w >> 16) & 255u) - ((b >> 16) & 255u)) & 255u;
-            uint32_t a = 255u - (dr + dg + db) / 3u;
-            g_ov_wht[i] = (b & 0x00FFFFFFu) | (a << 24);
-        }
+        for (size_t i = 0; i < n; i++) g_ov_wht[i] = dp_ov_unmix(g_ov_blk[i], g_ov_wht[i]);
         memset(g_ov_blk, 0, n * 4);
         out = g_ov_wht;
     }

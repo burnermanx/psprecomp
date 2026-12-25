@@ -981,7 +981,8 @@ void psp_window_report_modes(void) {
                    SDL_JoystickGetDeviceProduct(i), SDL_IsGameController(i) ? "" : " (SDL has no mapping for it: the game cannot use it)");
 }
 
-/* --high-fps auto (psp_render_high_fps < 0): on when the screen is fixed refresh and its mode is above 62 Hz. Resolved in the
+/* --high-fps auto (psp_render_high_fps < 0): on when the screen's mode is above 62 Hz (or 50..62 Hz fixed, paced as 75). A
+ * variable refresh screen above 62 Hz gets the extra frames at its maximum rate, as with "on". Resolved in the
  * window thread before the window exists, because high fps needs the Vulkan window (the direct present). */
 static void hfps_resolve_auto(void) {
     const int menus = psp_render_high_fps == -2;
@@ -993,10 +994,9 @@ static void hfps_resolve_auto(void) {
     const int vrr = psp_window_vrr();
     const char *why;
     int on = 0;
-    if (vrr) why = "the screen is in variable refresh mode, which already follows the guest's rate";
-    else if (hz <= 62 && !(psp_render_high_fps_60 && hz >= 50)) why = "the screen's mode is 60 Hz or less, there is nothing to add";
+    if (hz <= 62 && (vrr || !(psp_render_high_fps_60 && hz >= 50))) why = "the screen's mode is 60 Hz or less, there is nothing to add";
     else on = 1;
-    if (on) snprintf(g_hfps_why, sizeof g_hfps_why, "on (auto: fixed refresh screen at %d Hz%s)", hz, hz <= 62 ? ", paced as 75 Hz" : "");
+    if (on) snprintf(g_hfps_why, sizeof g_hfps_why, "on (auto: %s refresh screen at %d Hz%s)", vrr ? "variable" : "fixed", hz, hz <= 62 ? ", paced as 75 Hz" : "");
     if (!on) { snprintf(g_hfps_why, sizeof g_hfps_why, "off (auto: %s, mode %d Hz)", why, hz); psp_render_high_fps_effects = 0; }
     psp_render_high_fps = on ? (menus ? 2 : 1) : 0;
     psp_render_high_fps_auto = on;

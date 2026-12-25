@@ -604,8 +604,10 @@ uint32_t psp_window_menu_bits(const uint8_t *ks, int alt, uint32_t confirm) {
     if (ks[SDL_SCANCODE_DOWN]) b |= B_DOWN;
     if (ks[SDL_SCANCODE_LEFT]) b |= B_LEFT;
     if (ks[SDL_SCANCODE_RIGHT]) b |= B_RIGHT;
-    if (!alt && (ks[SDL_SCANCODE_RETURN] || ks[SDL_SCANCODE_KP_ENTER])) b |= confirm;
-    if (ks[SDL_SCANCODE_ESCAPE]) b |= (confirm & (B_CROSS | B_CIRCLE)) ^ (B_CROSS | B_CIRCLE);
+    if (!alt && (ks[SDL_SCANCODE_RETURN] || ks[SDL_SCANCODE_KP_ENTER])) b |= confirm & 0xFFFFu;
+    /* a calibration: Space taps the beat (a button of its own), and Escape is only "back", never a button that would tap */
+    if (confirm & PSP_MENU_CALIBRATING) { if (ks[SDL_SCANCODE_SPACE]) b |= B_SQUARE; }
+    else if (ks[SDL_SCANCODE_ESCAPE]) b |= (confirm & (B_CROSS | B_CIRCLE)) ^ (B_CROSS | B_CIRCLE);
     if (ks[SDL_SCANCODE_LSHIFT]) b |= B_L;
     if (ks[SDL_SCANCODE_RSHIFT]) b |= B_R;
     if (ks[SDL_SCANCODE_TAB]) b |= B_TRIANGLE;
@@ -1668,7 +1670,8 @@ static int window_main(void *arg) {
                     if (!ev.key.repeat && !atomic_load(&g_cap_sc)) { atomic_store(&g_cap_sc, (int)ev.key.keysym.scancode); g_cap_held = (int)ev.key.keysym.scancode; }
                 } else if (ev.key.keysym.sym == SDLK_ESCAPE) {
                     /* in a menu Escape is already the cancel button: counted too, it would be two presses */
-                    if (!ev.key.repeat && atomic_load(&g_menu_keys) <= 0) atomic_fetch_add(&g_esc, 1);
+                    const int m = atomic_load(&g_menu_keys);
+                    if (!ev.key.repeat && (m <= 0 || (m & PSP_MENU_CALIBRATING))) atomic_fetch_add(&g_esc, 1);
                 } else if (ev.key.keysym.sym == SDLK_F11 && !ev.key.repeat) {
                     toggle_fullscreen(win);
                 } else if ((ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER) &&

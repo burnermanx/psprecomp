@@ -71,6 +71,7 @@ int psp_window_take_escape(void);
  * ignored: arrows = d-pad, Enter = confirm, Escape = the other one, Left/Right Shift = L/R, Tab = triangle, Ctrl = square,
  * Backspace = SELECT. During a song the player's map applies and Escape is START. Never called: the map applies everywhere. */
 void psp_window_set_menu_keys(int confirm);
+#define PSP_MENU_CALIBRATING 0x10000   /* added to `confirm`: Space is square (a tap) and Escape only counts in take_escape */
 uint32_t psp_window_menu_bits(const uint8_t *ks, int alt, uint32_t confirm);
 #define PSP_PAD_KIND_KEYBOARD 5   /* psp_window_pad_kind: the keyboard was used last */
 

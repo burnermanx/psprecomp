@@ -96,6 +96,9 @@ int main(void) {
     REQUIRE(psp_window_menu_bits(ks, 0, 0x2000) == (0x0010 | 0x0100 | 0x0200));
     memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_TAB] = ks[SDL_SCANCODE_BACKSPACE] = ks[SDL_SCANCODE_RCTRL] = 1;
     REQUIRE(psp_window_menu_bits(ks, 0, 0x2000) == (0x1000 | 0x0001 | 0x8000));
+    memset(ks, 0, sizeof ks); ks[SDL_SCANCODE_SPACE] = ks[SDL_SCANCODE_ESCAPE] = 1;
+    REQUIRE(psp_window_menu_bits(ks, 0, 0x2008 | PSP_MENU_CALIBRATING) == 0x8000);   /* Space taps, Escape is no button */
+    REQUIRE(psp_window_menu_bits(ks, 0, 0x2008) == 0x4000);
     psp_window_keymap_reset();
     return 0;
 }

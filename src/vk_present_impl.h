@@ -972,6 +972,14 @@ static int dp_overlay_decide(int *fresh) {
                 for (int x = rr[i][0]; x < rr[i][2]; x++) g_ov_wht[(size_t)y * VW + x] |= 0xFF000000u;
         g_ov_out = g_ov_wht;
         psp_perf_count(PSP_PERF_OVERLAY_RB);
+        /* The composite pass is scissored to this box: without it the box of an older layer cuts the patches off. */
+        memcpy(g_ov_bbox, rr[0], sizeof g_ov_bbox);
+        for (int i = 1; i < rn; i++) {
+            if (rr[i][0] < g_ov_bbox[0]) g_ov_bbox[0] = rr[i][0];
+            if (rr[i][1] < g_ov_bbox[1]) g_ov_bbox[1] = rr[i][1];
+            if (rr[i][2] > g_ov_bbox[2]) g_ov_bbox[2] = rr[i][2];
+            if (rr[i][3] > g_ov_bbox[3]) g_ov_bbox[3] = rr[i][3];
+        }
         /* What changed, and so what goes up: the same rectangles as the layer last uploaded, and only
          * where a row differs; any other case replaces the whole layer (zero outside the rectangles). */
         const int same = g_ov_prev_on && g_ov_prev_rect && g_ov_prev_rn == rn &&

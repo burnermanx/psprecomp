@@ -619,6 +619,15 @@ uint32_t psp_window_menu_bits(const uint8_t *ks, int alt, uint32_t confirm) {
 static atomic_int g_menu_keys = -1;   /* -1: the host does not say; 0: a song (the player's map); else: a menu, the confirm button */
 void psp_window_set_menu_keys(int confirm) { atomic_store(&g_menu_keys, confirm); }
 
+static atomic_int g_esc;            /* Escape presses not yet taken by the host */
+
+/* Escape is a count for the host (take_escape), except in a menu: there it is already the cancel button, and counted too it
+ * would be two presses. A calibration keeps the count, since a button would tap. */
+static void escape_press(void) {
+    const int m = atomic_load(&g_menu_keys);
+    if (m <= 0 || (m & PSP_MENU_CALIBRATING)) atomic_fetch_add(&g_esc, 1);
+}
+
 /* Test aid: EMOTIONALSENSE_TEST_KEYS="600:Return,700:Escape" holds that key for 6 vblanks from that one. */
 static int test_keys(uint8_t *ks) {
     static const char *list; static int init;
@@ -631,6 +640,8 @@ static int test_keys(uint8_t *ks) {
         char nm[32]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(e + 1, ","), e + 1);
         const int sc = name_sc(nm);
         if (sc > 0) ks[sc] = 1;
+        static unsigned long long esc_done;          /* no event for a test key: count its press here */
+        if (sc == SDL_SCANCODE_ESCAPE && esc_done != at) { esc_done = at; escape_press(); }
     }
     return 1;
 }
@@ -773,7 +784,6 @@ static FILE *g_trace;
 static atomic_int g_present_state;  /* 0 starting, 1 running, -1 failed */
 static atomic_int g_dirty = 1;      /* redraw the last frame (resize, expose) */
 static atomic_int g_refit;          /* the window size changed: refit the scale */
-static atomic_int g_esc;            /* Escape presses not yet taken by the host */
 #ifdef __ANDROID__
 static atomic_int g_paused;         /* 1 while the Android activity is backgrounded */
 #endif
@@ -1669,9 +1679,7 @@ static int window_main(void *arg) {
                 if (atomic_load(&g_capture)) {      /* the key goes to the host's dialog, nothing else */
                     if (!ev.key.repeat && !atomic_load(&g_cap_sc)) { atomic_store(&g_cap_sc, (int)ev.key.keysym.scancode); g_cap_held = (int)ev.key.keysym.scancode; }
                 } else if (ev.key.keysym.sym == SDLK_ESCAPE) {
-                    /* in a menu Escape is already the cancel button: counted too, it would be two presses */
-                    const int m = atomic_load(&g_menu_keys);
-                    if (!ev.key.repeat && (m <= 0 || (m & PSP_MENU_CALIBRATING))) atomic_fetch_add(&g_esc, 1);
+                    if (!ev.key.repeat) escape_press();
                 } else if (ev.key.keysym.sym == SDLK_F11 && !ev.key.repeat) {
                     toggle_fullscreen(win);
                 } else if ((ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER) &&

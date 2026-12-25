@@ -662,8 +662,11 @@ static uint32_t keyboard(int *stick_dir, uint32_t *trig, int live) {
     if ((menu > 0) != (last_mode > 0)) memcpy(stale, was, sizeof stale);
     last_mode = menu;
     memcpy(was, ks, sizeof was);
+    /* Alt+Enter is the full screen toggle: that Enter is no button, not even after Alt is let go first. */
+    const int alt = ks[SDL_SCANCODE_LALT] || ks[SDL_SCANCODE_RALT] || (live && (SDL_GetModState() & KMOD_ALT) != 0);
+    if (alt && ks[SDL_SCANCODE_RETURN]) stale[SDL_SCANCODE_RETURN] = 1;
+    if (alt && ks[SDL_SCANCODE_KP_ENTER]) stale[SDL_SCANCODE_KP_ENTER] = 1;
     for (int i = 0; i < SDL_NUM_SCANCODES; i++) { if (!ks[i]) stale[i] = 0; else if (stale[i]) ks[i] = 0; }
-    const int alt = live && (SDL_GetModState() & KMOD_ALT) != 0;
     uint32_t b;
     if (menu > 0) { *stick_dir = 0; b = psp_window_menu_bits(ks, alt, (uint32_t)menu); }
     else {

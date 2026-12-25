@@ -65,6 +65,14 @@ void psp_window_request_close(void);
  * game never sees it as a button; a host feature may use it as "back". */
 int psp_window_take_escape(void);
 
+/* Fixed menu keys. A host that knows where the game is calls this every frame: `confirm` is the PSP button (cross 0x4000 or
+ * circle 0x2000, before the face swap) that confirms in a menu, 0 during a song. In a menu the player's keyboard map is
+ * ignored: arrows = d-pad, Enter = confirm, Escape = the other one, Left/Right Shift = L/R, Tab = triangle, Ctrl = square,
+ * Backspace = SELECT. During a song the player's map applies and Escape is START. Never called: the map applies everywhere. */
+void psp_window_set_menu_keys(int confirm);
+uint32_t psp_window_menu_bits(const uint8_t *ks, int alt, uint32_t confirm);
+#define PSP_PAD_KIND_KEYBOARD 5   /* psp_window_pad_kind: the keyboard was used last */
+
 /* A host overlay drawn over the presented frame (menus of the host, not of the
  * game). `fn` runs on the present thread for every presented frame with the
  * frame's RGBA8 pixels (0xAABBGGRR) in a scratch copy, `w`x`h` (480x272 times

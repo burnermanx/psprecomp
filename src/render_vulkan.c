@@ -1806,6 +1806,15 @@ static const float PC_B[][4] = { {0, 0, 0, 1}, {0, 0, 0.72f, 0}, {0.72f, 0, 1, 0
                                  {1, 0.38f, 0.72f, 0.5f}, {0.72f, 0.5f, 0, 0.5f}, {0.72f, 0.5f, 1, 0.62f},
                                  {1, 0.62f, 1, 0.88f}, {1, 0.88f, 0.72f, 1}, {0.72f, 1, 0, 1} };
 static const float PC_1[][4] = { {0.6f, 0, 0.6f, 1}, {0.6f, 0, 0.1f, 0.28f} };
+/* Keyboard keycaps ("ENT", "ESC", "TAB", "CTL"), '^' the Shift arrow and '<' the Backspace one. */
+static const float PC_A[][4] = { {0, 1, 0.5f, 0}, {0.5f, 0, 1, 1}, {0.2f, 0.62f, 0.8f, 0.62f} };
+static const float PC_C[][4] = { {1, 0.1f, 0.7f, 0}, {0.7f, 0, 0.25f, 0}, {0.25f, 0, 0, 0.25f}, {0, 0.25f, 0, 0.75f}, {0, 0.75f, 0.25f, 1}, {0.25f, 1, 0.7f, 1}, {0.7f, 1, 1, 0.9f} };
+static const float PC_E[][4] = { {0, 0, 0, 1}, {0, 0, 1, 0}, {0, 0.5f, 0.75f, 0.5f}, {0, 1, 1, 1} };
+static const float PC_N[][4] = { {0, 1, 0, 0}, {0, 0, 1, 1}, {1, 1, 1, 0} };
+static const float PC_S[][4] = { {1, 0.12f, 0.75f, 0}, {0.75f, 0, 0.2f, 0}, {0.2f, 0, 0, 0.2f}, {0, 0.2f, 0.2f, 0.47f}, {0.2f, 0.47f, 0.8f, 0.53f}, {0.8f, 0.53f, 1, 0.8f}, {1, 0.8f, 0.8f, 1}, {0.8f, 1, 0.25f, 1}, {0.25f, 1, 0, 0.88f} };
+static const float PC_T[][4] = { {0, 0, 1, 0}, {0.5f, 0, 0.5f, 1} };
+static const float PC_SHIFT[][4] = { {0.5f, 0, 0, 0.5f}, {0.5f, 0, 1, 0.5f}, {0, 0.5f, 0.28f, 0.5f}, {1, 0.5f, 0.72f, 0.5f}, {0.28f, 0.5f, 0.28f, 1}, {0.72f, 0.5f, 0.72f, 1}, {0.28f, 1, 0.72f, 1} };
+static const float PC_BKSP[][4] = { {0, 0.5f, 0.45f, 0.05f}, {0, 0.5f, 0.45f, 0.95f}, {0, 0.5f, 1, 0.5f} };
 
 /* Coverage (0..1) of a pill label at (x, y), in texels from the box centre; `ppt` = pixels per texel. */
 static float pill_label_cov(const char *lb, float x, float y, float ppt) {
@@ -1854,6 +1863,14 @@ static float pill_label_cov(const char *lb, float x, float y, float ppt) {
         case 'R': sg = PC_R; ns = 7; break;
         case 'B': sg = PC_B; ns = 10; break;
         case '1': sg = PC_1; ns = 2; break;
+        case 'A': sg = PC_A; ns = 3; break;
+        case 'C': sg = PC_C; ns = 7; break;
+        case 'E': sg = PC_E; ns = 4; break;
+        case 'N': sg = PC_N; ns = 3; break;
+        case 'S': sg = PC_S; ns = 9; break;
+        case 'T': sg = PC_T; ns = 2; break;
+        case '^': sg = PC_SHIFT; ns = 7; break;
+        case '<': sg = PC_BKSP; ns = 3; break;
         default: sg = NULL; ns = 0; break;
         }
         if (sg) {
@@ -1928,6 +1945,22 @@ static void pill_paint(uint32_t *px, int stride, int ph, int X, int Y, int W, in
         }
 }
 
+/* A keyboard key on a face glyph: the disc turns dark and carries the key's name in white. */
+static void key_paint(uint32_t *px, int stride, int x0, int y0, int gw, int gh, const char *label) {
+    const int n = (int)strlen(label);
+    const float cx = (gw - 1) * 0.5f, cy = (gh - 1) * 0.5f, rin = gw * 0.48f;
+    const float ppt = (float)gw / (7.0f * (float)n + 3.0f);        /* pixels per unit of pill_label_cov: the text spans the disc */
+    for (int y = 0; y < gh; y++)
+        for (int x = 0; x < gw; x++) {
+            uint32_t *p = &px[(size_t)(y0 + y) * (size_t)stride + (size_t)(x0 + x)];
+            const float dx = (float)x - cx, dy = (float)y - cy;
+            if ((*p >> 24) < 0xE0 || sqrtf(dx * dx + dy * dy) > rin) continue;
+            const float c = pill_label_cov(label, dx / ppt, dy / ppt, ppt);
+            const uint32_t v = (uint32_t)(24.0f + (255.0f - 24.0f) * c + 0.5f);
+            *p = 0xFF000000u | v | (v << 8) | (v << 16);
+        }
+}
+
 /* Apply every rule of `key` to the uploaded copy, `s` times the original size, as the current
  * map says. `src` is an untouched copy of the same texture (a rectangle's look can be another
  * rectangle's pixels: the circle glyph of a pair becomes the cross glyph, exactly). */
@@ -1945,7 +1978,9 @@ static void glyph_rewrite(uint32_t *px, const uint32_t *src, int up_w, int s, ui
                 pill_paint(px, up_w, h * s, r->x * s, r->y * s, gw, gh, s, lk->label, lk->rgb);
             continue;
         }
-        if (lk->letter) {
+        if (lk->label[0]) {
+            key_paint(px, up_w, r->x * s, r->y * s, gw, gh, lk->label);
+        } else if (lk->letter) {
             glyph_paint(px, up_w, r->x * s, r->y * s, gw, gh, lk->letter, lk->rgb, r->rot);
         } else if (lk->shows && lk->shows != r->sym) {
             const psp_glyph_rule *o = NULL;                 /* a rectangle of this texture that holds that symbol */
@@ -2435,6 +2470,10 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     int up_w = pack ? pack->w : st->tex_w;
     int up_h = pack ? pack->h : st->tex_h;
     int uv_scale = pack ? up_w / st->tex_w : 1;
+    /* Key names do not fit the game's 12-texel discs: such a texture is uploaded 4x (nearest, then repainted). */
+    int key_up = 0;
+    for (int i = 0; !pack && glyph_swap && i < 4; i++) key_up |= g_gmap[g_gmap_cur].look[i].label[0] != 0;
+    if (key_up) { uv_scale = 4; up_w = st->tex_w * 4; up_h = st->tex_h * 4; }
     const int pfmt = pack ? pack->fmt : PSP_TEXFMT_RGBA;
     int psrc = pack ? pack->tag : 0;
     const int video = !pack && !glyph_swap && vfsr_candidate(st);
@@ -2508,6 +2547,9 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     }
 
     if (bga && !pack && !glyph_swap) bga_arrive(dst, slot, data_hash);
+    if (key_up)                                 /* in place, from the last texel back */
+        for (int y = up_h - 1; y >= 0; y--)
+            for (int x = up_w - 1; x >= 0; x--) dst[(size_t)y * (size_t)up_w + (size_t)x] = dst[(y / 4) * w + x / 4];
 
     if (glyph_swap) {
         uint32_t *orig = malloc((size_t)up_w * (size_t)up_h * 4u);

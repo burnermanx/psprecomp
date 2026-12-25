@@ -259,6 +259,7 @@ const char *psp_window_action_name(int i) { (void)i; return NULL; }
 int psp_window_set_default_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
 int psp_window_set_keymap(const char *s) { (void)s; return 0; }
 int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
+void psp_window_set_menu_keys(int confirm) { (void)confirm; }
 void psp_window_capture(int on) { (void)on; }
 int psp_window_capture_key(char *b, size_t n) { (void)b; (void)n; return 0; }
 int psp_window_set_pad_button(const char *a, const char *b) { (void)a; (void)b; return -1; }
@@ -574,6 +575,8 @@ int psp_window_capture_key(char *buf, size_t n) {
     return 1;
 }
 
+static atomic_int g_pad_kind;       /* kind of what last pressed something (PSP_PAD_KIND_*), 0 none */
+
 /* The buttons for a keyboard state (one byte per scancode), the stick direction (-1, 0, 1) and the triggers. */
 uint32_t psp_window_keymap_bits(const uint8_t *ks, int alt, int *stick_dir, uint32_t *trig) {
     uint32_t b = 0;
@@ -594,15 +597,68 @@ uint32_t psp_window_keymap_bits(const uint8_t *ks, int alt, int *stick_dir, uint
     return b;
 }
 
-static uint32_t keyboard(int *stick_dir, uint32_t *trig) {
+/* The fixed keys of the menus (psp_window_set_menu_keys): the player's map cannot take them away. */
+uint32_t psp_window_menu_bits(const uint8_t *ks, int alt, uint32_t confirm) {
+    uint32_t b = 0;
+    if (ks[SDL_SCANCODE_UP]) b |= B_UP;
+    if (ks[SDL_SCANCODE_DOWN]) b |= B_DOWN;
+    if (ks[SDL_SCANCODE_LEFT]) b |= B_LEFT;
+    if (ks[SDL_SCANCODE_RIGHT]) b |= B_RIGHT;
+    if (!alt && (ks[SDL_SCANCODE_RETURN] || ks[SDL_SCANCODE_KP_ENTER])) b |= confirm;
+    if (ks[SDL_SCANCODE_ESCAPE]) b |= confirm ^ (B_CROSS | B_CIRCLE);
+    if (ks[SDL_SCANCODE_LSHIFT]) b |= B_L;
+    if (ks[SDL_SCANCODE_RSHIFT]) b |= B_R;
+    if (ks[SDL_SCANCODE_TAB]) b |= B_TRIANGLE;
+    if (ks[SDL_SCANCODE_BACKSPACE]) b |= B_SELECT;
+    if (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL]) b |= B_SQUARE;
+    return b;
+}
+
+static atomic_int g_menu_keys = -1;   /* -1: the host does not say; 0: a song (the player's map); else: a menu, the confirm button */
+void psp_window_set_menu_keys(int confirm) { atomic_store(&g_menu_keys, confirm); }
+
+/* Test aid: EMOTIONALSENSE_TEST_KEYS="600:Return,700:Escape" holds that key for 6 vblanks from that one. */
+static int test_keys(uint8_t *ks) {
+    static const char *list; static int init;
+    if (!init) { init = 1; list = getenv("EMOTIONALSENSE_TEST_KEYS"); }
+    if (!list || !*list) return 0;
+    const uint64_t vb = psp_display_vblanks();
+    for (const char *p = list; p && *p; p = strchr(p, ','), p = p ? p + 1 : NULL) {
+        char *e; const unsigned long long at = strtoull(p, &e, 10);
+        if (*e != ':' || vb < at || vb >= at + 6) continue;
+        char nm[32]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(e + 1, ","), e + 1);
+        const int sc = name_sc(nm);
+        if (sc > 0) ks[sc] = 1;
+    }
+    return 1;
+}
+
+static uint32_t keyboard(int *stick_dir, uint32_t *trig, int live) {
     if (atomic_load(&g_capture)) { *stick_dir = 0; return 0; }
-    const Uint8 *ks = SDL_GetKeyboardState(NULL);
-    uint8_t cp[SDL_NUM_SCANCODES];
+    static uint8_t stale[SDL_NUM_SCANCODES], was[SDL_NUM_SCANCODES];
+    static int last_mode = -1;
+    uint8_t ks[SDL_NUM_SCANCODES];
+    if (live) memcpy(ks, SDL_GetKeyboardState(NULL), sizeof ks); else memset(ks, 0, sizeof ks);
+    test_keys(ks);
     if (g_cap_held) {
         if (!ks[g_cap_held]) g_cap_held = 0;
-        else { memcpy(cp, ks, sizeof cp); cp[g_cap_held] = 0; ks = cp; }
+        else ks[g_cap_held] = 0;
     }
-    return psp_window_keymap_bits(ks, (SDL_GetModState() & KMOD_ALT) != 0, stick_dir, trig);
+    /* A key held while the menus and the song swap maps (Enter on "Resume") would be a new press of another button. */
+    const int menu = atomic_load(&g_menu_keys);
+    if ((menu > 0) != (last_mode > 0)) memcpy(stale, was, sizeof stale);
+    last_mode = menu;
+    memcpy(was, ks, sizeof was);
+    for (int i = 0; i < SDL_NUM_SCANCODES; i++) { if (!ks[i]) stale[i] = 0; else if (stale[i]) ks[i] = 0; }
+    const int alt = live && (SDL_GetModState() & KMOD_ALT) != 0;
+    uint32_t b;
+    if (menu > 0) { *stick_dir = 0; b = psp_window_menu_bits(ks, alt, (uint32_t)menu); }
+    else {
+        b = psp_window_keymap_bits(ks, alt, stick_dir, trig);
+        if (menu == 0 && ks[SDL_SCANCODE_ESCAPE]) b |= B_START;   /* Escape pauses the song */
+    }
+    if (b) atomic_store(&g_pad_kind, PSP_PAD_KIND_KEYBOARD);
+    return b;
 }
 
 /* What kind of controller is this, for a host that draws its button names (1 xbox,
@@ -633,7 +689,6 @@ static int pad_kind(SDL_GameController *gc) {
 }
 
 #define MAX_PADS 4
-static atomic_int g_pad_kind;       /* kind of the controller that last pressed something, 0 none */
 int psp_window_pad_kind(void) { return atomic_load(&g_pad_kind); }
 
 static uint32_t pad_pressed(SDL_GameController *gc) {
@@ -1612,7 +1667,8 @@ static int window_main(void *arg) {
                 if (atomic_load(&g_capture)) {      /* the key goes to the host's dialog, nothing else */
                     if (!ev.key.repeat && !atomic_load(&g_cap_sc)) { atomic_store(&g_cap_sc, (int)ev.key.keysym.scancode); g_cap_held = (int)ev.key.keysym.scancode; }
                 } else if (ev.key.keysym.sym == SDLK_ESCAPE) {
-                    if (!ev.key.repeat) atomic_fetch_add(&g_esc, 1);
+                    /* in a menu Escape is already the cancel button: counted too, it would be two presses */
+                    if (!ev.key.repeat && atomic_load(&g_menu_keys) <= 0) atomic_fetch_add(&g_esc, 1);
                 } else if (ev.key.keysym.sym == SDLK_F11 && !ev.key.repeat) {
                     toggle_fullscreen(win);
                 } else if ((ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER) &&
@@ -1656,9 +1712,12 @@ static int window_main(void *arg) {
             shift_shortcuts(focus);
             if (focus) {
                 int sd = 0;
-                bk = keyboard(&sd, &trig);
+                bk = keyboard(&sd, &trig, 1);
                 if (!moved && sd) ax = sd > 0 ? 255 : 0;
             }
+        } else if (getenv("EMOTIONALSENSE_TEST_KEYS")) {
+            int sd = 0;
+            bk = keyboard(&sd, &trig, 0);
         }
         uint32_t tb = atomic_load_explicit(&g_touch_buttons, memory_order_relaxed);
         uint32_t tt = atomic_load_explicit(&g_touch_triggers, memory_order_relaxed);
@@ -1801,6 +1860,7 @@ const char *psp_window_action_name(int i) { (void)i; return NULL; }
 int psp_window_set_default_key(const char *a, const char *k) { (void)a; (void)k; return -1; }
 int psp_window_set_keymap(const char *s) { (void)s; return 0; }
 int psp_window_get_keymap(char *b, size_t n) { if (n) b[0] = 0; return 0; }
+void psp_window_set_menu_keys(int confirm) { (void)confirm; }
 void psp_window_capture(int on) { (void)on; }
 int psp_window_capture_key(char *b, size_t n) { (void)b; (void)n; return 0; }
 int psp_window_set_pad_button(const char *a, const char *b) { (void)a; (void)b; return -1; }

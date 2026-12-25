@@ -94,6 +94,10 @@ void psp_audio_host_push(const int16_t *pcm, int frames);
 uint32_t psp_audio_host_queued_frames(void);
 uint32_t psp_audio_host_target_frames(void);
 
+/* What channel `channel` really played since the start: frames the device took, frames of silence it got instead (the ring ran
+ * dry: everything after is that much later), and what is waiting now. For a game's own sync diagnostics. 0 for no such channel. */
+int psp_audio_channel_stats(int channel, uint64_t *played, uint64_t *silence, uint32_t *queued);
+
 #ifdef __cplusplus
 }
 #endif

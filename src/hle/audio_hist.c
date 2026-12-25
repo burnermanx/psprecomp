@@ -68,6 +68,7 @@ typedef struct {
     uint64_t lat_n;             /* samples counted in lat_sum (trace window) */
     uint64_t last_fill_us;
     uint64_t blocks, underruns, silence, dropped;
+    uint64_t played;            /* frames the device took */
     uint64_t level_sum, level_n;
     uint32_t level_min, level_max;
 } audio_ring;
@@ -186,6 +187,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             out[2 * i + 1] = clamp16(rr);
             r->tail = (r->tail + 1) % RING_SAMPLES;
             r->count--;
+            r->played++;
         }
         if (r->level_n == 0 || r->count < r->level_min) r->level_min = r->count;
         if (r->count > r->level_max) r->level_max = r->count;
@@ -614,6 +616,16 @@ void psp_audio_host_push(const int16_t *pcm, int frames) {
     if (!g_host_ring.target) g_host_ring.target = g_target;
     if (!g_host_ring.active && g_host_ring.count >= g_host_ring.target) g_host_ring.active = 1;
     pthread_mutex_unlock(&g_lock);
+}
+
+int psp_audio_channel_stats(int channel, uint64_t *played, uint64_t *silence, uint32_t *queued) {
+    if (channel < 0 || channel >= AUDIO_CHANNELS) return 0;
+    pthread_mutex_lock(&g_lock);
+    *played = g_ring[channel].played;
+    *silence = g_ring[channel].silence;
+    *queued = g_ring[channel].count;
+    pthread_mutex_unlock(&g_lock);
+    return 1;
 }
 
 uint32_t psp_audio_host_queued_frames(void) {

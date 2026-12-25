@@ -1946,7 +1946,7 @@ static void pill_paint(uint32_t *px, int stride, int ph, int X, int Y, int W, in
 }
 
 /* A keyboard key on a face glyph: the disc turns dark and carries the key's name in white. */
-static void key_paint(uint32_t *px, int stride, int x0, int y0, int gw, int gh, const char *label) {
+static void key_paint(uint32_t *px, int stride, int x0, int y0, int gw, int gh, const char *label, int rot) {
     const int n = (int)strlen(label);
     const float cx = (gw - 1) * 0.5f, cy = (gh - 1) * 0.5f, rin = gw * 0.48f;
     const float ppt = (float)gw / (7.0f * (float)n + 3.0f);        /* pixels per unit of pill_label_cov: the text spans the disc */
@@ -1955,7 +1955,9 @@ static void key_paint(uint32_t *px, int stride, int x0, int y0, int gw, int gh, 
             uint32_t *p = &px[(size_t)(y0 + y) * (size_t)stride + (size_t)(x0 + x)];
             const float dx = (float)x - cx, dy = (float)y - cy;
             if ((*p >> 24) < 0xE0 || sqrtf(dx * dx + dy * dy) > rin) continue;
-            const float c = pill_label_cov(label, dx / ppt, dy / ppt, ppt);
+            float rx = dx, ry = dy;                            /* undo the texture's turn, as glyph_paint does */
+            for (int k = 0; k < (rot & 3); k++) { float t = rx; rx = ry; ry = -t; }
+            const float c = pill_label_cov(label, rx / ppt, ry / ppt, ppt);
             const uint32_t v = (uint32_t)(24.0f + (255.0f - 24.0f) * c + 0.5f);
             *p = 0xFF000000u | v | (v << 8) | (v << 16);
         }
@@ -1979,7 +1981,7 @@ static void glyph_rewrite(uint32_t *px, const uint32_t *src, int up_w, int s, ui
             continue;
         }
         if (lk->label[0]) {
-            key_paint(px, up_w, r->x * s, r->y * s, gw, gh, lk->label);
+            key_paint(px, up_w, r->x * s, r->y * s, gw, gh, lk->label, r->rot);
         } else if (lk->letter) {
             glyph_paint(px, up_w, r->x * s, r->y * s, gw, gh, lk->letter, lk->rgb, r->rot);
         } else if (lk->shows && lk->shows != r->sym) {
@@ -2473,7 +2475,11 @@ static int resolve_texture(const psp_draw_state *st, const float *fill_uv) {
     /* Key names do not fit the game's 12-texel discs: such a texture is uploaded 4x (nearest, then repainted). */
     int key_up = 0;
     for (int i = 0; !pack && glyph_swap && i < 4; i++) key_up |= g_gmap[g_gmap_cur].look[i].label[0] != 0;
-    if (key_up) { uv_scale = 4; up_w = st->tex_w * 4; up_h = st->tex_h * 4; }
+    if (key_up) {                               /* 4x, or less where that would not fit the staging slot (512x512) */
+        uv_scale = 4;
+        while (uv_scale > 1 && (uint64_t)st->tex_w * st->tex_h * 4u * uv_scale * uv_scale > g_tex_cap - 4096u) uv_scale /= 2;
+        up_w = st->tex_w * uv_scale; up_h = st->tex_h * uv_scale;
+    }
     const int pfmt = pack ? pack->fmt : PSP_TEXFMT_RGBA;
     int psrc = pack ? pack->tag : 0;
     const int video = !pack && !glyph_swap && vfsr_candidate(st);

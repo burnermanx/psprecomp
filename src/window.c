@@ -659,7 +659,8 @@ static uint32_t keyboard(int *stick_dir, uint32_t *trig, int live) {
     }
     /* A key held while the menus and the song swap maps (Enter on "Resume") would be a new press of another button. */
     const int menu = atomic_load(&g_menu_keys);
-    if ((menu > 0) != (last_mode > 0)) memcpy(stale, was, sizeof stale);
+    /* ... or into or out of a calibration, whose Escape is no button: still held on leaving, it would be a new "back". */
+    if (menu != last_mode && ((menu > 0) != (last_mode > 0) || ((menu ^ last_mode) & PSP_MENU_CALIBRATING))) memcpy(stale, was, sizeof stale);
     last_mode = menu;
     memcpy(was, ks, sizeof was);
     /* Alt+Enter is the full screen toggle: that Enter is no button, not even after Alt is let go first. */
